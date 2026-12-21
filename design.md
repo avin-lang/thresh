@@ -21,6 +21,28 @@ Intuition, Naturalness: The Avin Language for Working Programmers* (`edadma/tour
 shuffle figure, drawn from a traced run, is the book's cover. So the core's code has to read well
 enough to be printed and explained.
 
+## The first milestone: useful in its own right (user, 2026-12-21)
+
+*"I should be able to write a serious program in avin that processes a huge amount of data, and run
+the program the normal way and then under thresh, and see a speedup."* thresh is worked on until
+this holds; the book waits for it. Concretely:
+
+- **Inputs larger than memory.** A source reads files lazily, a partition at a time, by byte ranges
+  split on line boundaries; nothing requires the whole dataset in memory. A shuffle that outgrows
+  its memory budget spills to disk.
+- **The same program, two ways.** A thresh program runs under the sequential executor (one thread,
+  the reference meaning) or the parallel executor, chosen at run time (a flag or environment
+  variable), with identical results.
+- **A benchmark suite** (`bench/`): several serious workloads (word count over a multi-gigabyte
+  text corpus, group-and-aggregate over a large CSV of generated sales records, a join of two large
+  tables, a sort), each written **twice**: as an ordinary avin program with loops and collections,
+  and with thresh. A generator makes the data at a chosen size (1 GB, 10 GB). `bench/RESULTS.md`
+  records plain avin, thresh sequential and thresh parallel, times and peak memory, on this machine
+  (18 cores, 64 GB).
+- **The bar:** thresh parallel clearly beats the plain program on every workload, scaling with
+  cores on CPU-bound work, and handles the size at which the plain in-memory program runs out of
+  memory.
+
 ## Stages
 
 | # | Stage | Contents |
@@ -32,7 +54,25 @@ enough to be printed and explained.
 | 5 | Distributed | a driver and workers over the network; the network shuffle; worker loss and recomputation from the plan |
 | 6 | Operations | modelled on marshal: a daemon and CLI (`submit`, `ls`, `status`, `tail`, `kill`, `history`, `stats`), `thresh top`, a JSON events stream, a remote API; memory per stage **learned from past runs**, the way marshal learns per owner and kind; a web dashboard on the same API |
 
+The milestone above needs stages 1–3, file sources that stream, spilling, and the benchmark suite.
 The book takes stages 1–3 and the REPL from stage 4.
+
+## Work order (items, one agent each)
+
+1. **core**: `Dataset[T]` as a lazy plan; `parallelize`; `map`, `filter`, `flatMap`,
+   `mapPartitions`, `union`; actions `collect`, `count`, `reduce`, `fold`, `take`, `foreach`; the
+   sequential executor; the laws as property tests.
+2. **files**: streaming text sources split by byte ranges on line boundaries; `textFile`,
+   `textFiles` (globs); `saveAsTextFile`; CSV and SIFT sources.
+3. **shuffle**: key-value datasets, partitioners, `reduceByKey`, `groupByKey`, `aggregateByKey`,
+   `distinct`, `sortByKey`, joins; stages split at shuffles; still sequential.
+4. **parallel**: the parallel executor on lightweight threads; the executor chosen at run time;
+   failed tasks as error values; the laws across executors.
+5. **spill**: memory budget for the shuffle; spilling sorted runs to disk and merging them.
+6. **bench**: the data generator, the workloads in plain avin and in thresh, `RESULTS.md`.
+7. **optimizer**: plan rewrites by deep pattern matching (map fusion, filter pushdown, shuffle
+   elision), with tests that the rewritten plan gives the same result.
+8. Then whatever the benchmark shows is slow.
 
 ## Laws every executor keeps
 
