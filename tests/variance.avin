@@ -4,13 +4,13 @@ import avin.testing.{assertCompiles, assertRefused}
 import dev.avinlang.thresh.{Dataset, parallelize}
 
 // A record type with a subtype, to show how datasets of the two relate.
-open class Animal(val name: string)
+open class Animal(val name: string): Sendable
 
 // An animal that barks.
 class Dog(name: string): Animal(name)
 
 // The two classes, as a snippet declares them for the compiler.
-val animals = "open class Animal(val name: string)\nclass Dog(name: string): Animal(name)\n"
+val animals = "open class Animal(val name: string): Sendable\nclass Dog(name: string): Animal(name)\n"
 
 @test("a dataset of dogs widens to a dataset of animals through map")
 widenByMap()

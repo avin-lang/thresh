@@ -1,23 +1,49 @@
 module tests
 
 import avin.fs
-import dev.avinlang.thresh.{Executor, Sequential}
+import avin.threads.{Atomic, Mutex}
 
-// Counts the calls a step makes, to show when a plan runs.
-class Calls(var count: int)
+import dev.avinlang.thresh.{Executor, Parallel, Sequential}
+
+// Counts the calls a step makes, on whichever threads make them, to show when a plan runs.
+class Calls()
+  private val calls = Atomic(0)
+
+  // The calls made since the last [Calls.reset].
+  count -> int = calls.load()
+
   // Records one call and answers `x` unchanged.
   seen[A](x: A) -> A
-    count += 1
+    _ = calls.add(1)
     x
+
+  // Starts the count again from zero.
+  reset() = calls.store(0)
+
+// What the steps of a plan note, in the order they note it, whichever threads they run on.
+class Trace[A: Sendable]()
+  private val noted = Mutex(Vector.empty[A]())
+
+  // Adds `x` after what is noted already.
+  note(x: A)
+    _ = noted.update(before -> before :+ x)
+
+  // Everything noted so far.
+  all -> Vector[A] = noted.get()
 
 // An executor that runs the last partition first, to show that the order partitions run in never
 // changes an answer.
 object Backwards: Executor
-  override runTasks[R](count: int, task: (int) -> R) -> Vector[R] =
+  override runTasks[R: Sendable](count: int, @sendable task: (int) -> R) -> Vector[R] =
     Vector.tabulate(count, k -> task(count - 1 - k)).reverse
 
-// The executors every law is checked under.
-val executors: Vector[Executor] = [Sequential, Backwards]
+// The executors every law is checked under: in order, backwards, and in parallel with one worker, with
+// fewer workers than most plans have partitions, and with more workers than any has.
+val executors: Vector[Executor] = [Sequential, Backwards, Parallel(1), Parallel(2), Parallel(16)]
+
+// Runs `body` once under each of [executors], given to every action in it.
+underEveryExecutor(body: (using Executor) -> unit) =
+  for executor in executors do body(using executor)
 
 // Reproducible pseudo-random numbers. Wrapping is intentional in this generator.
 class Samples(var state: long)

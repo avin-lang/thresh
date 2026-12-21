@@ -2,11 +2,11 @@ module dev.avinlang.thresh
 
 // A run of steps with no shuffle inside: `partitions` partitions, each opened by `open` as a stream
 // that reads its input only as far as it is read, and that no other partition has to wait for.
-data Stage[T](partitions: int, open: (int) -> Iterator[T])
+data Stage[T: Sendable](partitions: int, open: @sendable (int) -> Iterator[T])
 
-impl[T] Stage[T]
+impl[T: Sendable] Stage[T]
   // This stage with `step` applied to each partition's stream.
-  through[U](step: (Iterator[T]) -> Iterator[U]) -> Stage[U] =
+  through[U: Sendable](@sendable step: (Iterator[T]) -> Iterator[U]) -> Stage[U] =
     Stage(partitions, index -> step(open(index)))
 
   // This stage's partitions followed by `other`'s.
@@ -18,7 +18,7 @@ impl[T] Stage[T]
 // A shuffle ends one stage and begins the next, so every stage before the last runs here, once, on
 // `executor`; the last stage reads what the shuffles before it left. A plan with no shuffle is one
 // stage, and nothing runs until it is opened.
-finalStage[T](dataset: Dataset[T], using executor: Executor) -> Stage[T]
+finalStage[T: Sendable](dataset: Dataset[T], using executor: Executor) -> Stage[T]
 finalStage(Source(partitions, open)) = Stage(partitions, open)
 finalStage(Mapped(input, f)) = finalStage(input).through(part -> part.map(f))
 finalStage(Filtered(input, keep)) = finalStage(input).through(part -> part.filter(keep))

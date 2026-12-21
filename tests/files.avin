@@ -4,6 +4,7 @@ import avin.fs
 import avin.io.{AlreadyExists, IoError, IsADirectory, NotFound, PermissionDenied}
 
 import avin.process.{pid, residentBytes}
+import avin.threads.Atomic
 
 import dev.avinlang.thresh.{
   Dataset, DefaultSplitBytes, Mapped, Sequential, Source, defaultPartitions, finalStage,
@@ -131,13 +132,15 @@ boundedMemory() = inTempDir(dir ->
   for _ in 0..<192 do out.writeText(piece).ok.get
   out.close().ok.get
   val before = residentBytes(pid()).ok.get
-  var peak = before
-  var seen = 0
+  val peak = Atomic(before)
+  val seen = Atomic(0)
   textFile(file, 3).ok.get.foreach(_ ->
-    seen += 1
-    if seen % 4096 == 0 then peak = peak.max(residentBytes(pid()).ok.get))
-  assertEq(seen, 192 * 1024)
-  assert(peak - before < long(64 * 1024 * 1024), s"resident memory grew by ${peak - before} bytes"))
+    if seen.add(1) % 4096 == 0
+      val now = residentBytes(pid()).ok.get
+      _ = peak.update(most -> most.max(now)))
+  assertEq(seen.load(), 192 * 1024)
+  val grown = peak.load() - before
+  assert(grown < long(64 * 1024 * 1024), s"resident memory grew by $grown bytes"))
 
 @test("a missing file is an error value")
 missingFile() = inTempDir(dir ->

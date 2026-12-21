@@ -4,7 +4,7 @@ module dev.avinlang.thresh
 //
 // The answer depends on the key alone, so equal keys meet in one partition whichever partition they
 // came from.
-trait Partitioner[K]
+trait Partitioner[K]: Sendable
   // How many partitions the keys are divided among.
   partitions -> int
 

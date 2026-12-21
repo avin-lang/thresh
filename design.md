@@ -49,7 +49,7 @@ this holds; the book waits for it. Concretely:
 |---|---|---|
 | 1 | Plans and narrow steps (and the optimizer: plan rewrites by deep pattern matching) | `Dataset[T]`; sources (`parallelize`, `textFile(s)`, CSV, SIFT); `map`, `filter`, `flatMap`, `mapPartitions`, `union`, `sample`; actions `collect`, `count`, `reduce`, `fold`, `take`, `foreach`, `save`; a sequential executor that defines the meaning every later executor must match |
 | 2 | The shuffle | key-value datasets; a hash partitioner and a range partitioner; `groupByKey`, `reduceByKey`, `aggregateByKey`, `sortByKey`, `distinct`, `join` (inner, left, right, full), `cogroup`; splitting the plan into stages at each shuffle |
-| 3 | Parallel execution | executors on lightweight threads and on actors; tasks; a failed task as an error value naming its stage and partition; retries; `cache`; the optional **trace** (each record's partition slot and reducer slot) that draws the shuffle figure |
+| 3 | Parallel execution | executors on lightweight threads and on actors; tasks; a failed task as an error value naming its stage and partition; `cache`; the optional **trace** (each record's partition slot and reducer slot) that draws the shuffle figure |
 | 4 | Working with it | a REPL session with thresh ready; a terminal progress line per stage; `explain()` printing the plan; metrics (time, records, shuffle bytes, skew per stage) |
 | 5 | Distributed | a driver and workers over the network; the network shuffle; worker loss and recomputation from the plan |
 | 6 | Operations | modelled on marshal: a daemon and CLI (`submit`, `ls`, `status`, `tail`, `kill`, `history`, `stats`), `thresh top`, a JSON events stream, a remote API; memory per stage **learned from past runs**, the way marshal learns per owner and kind; a web dashboard on the same API |
@@ -94,9 +94,9 @@ over it never needs a cast.
   method, `runTasks(count, task)`, runs `task(0)` to `task(count - 1)` and answers the results in that
   order. `runNumbered(dataset, task)` and `runPartitions(dataset, task)`, written on it, apply `task`
   to every partition's stream, with or without its number (`saveAsTextFile` names its files by it).
-  `Sequential` runs tasks one after another and is the reference. Every action is a per-partition task
-  plus a combination of the results in partition order, so the parallel executor (work order 4) has
-  nothing to change in the actions.
+  `Sequential` runs tasks one after another and is the reference; `Parallel` runs them on threads.
+  Every action is a per-partition task plus a combination of the results in partition order, the same
+  under both.
 - **The executor is a contextual parameter** of every action, defaulting to `Sequential`: a program
   picks another with `given executor: Executor = …`, or passes one by name for one action.
 
@@ -122,7 +122,7 @@ The steps are in `keyed.avin`, the partitioners in `partitioner.avin`, the shuff
 - **Combining before the shuffle.** `reduceByKey` and `aggregateByKey` total each key inside its map
   task, and `distinct` drops its repeats there, so one record per key and map partition crosses.
   `groupByKey` sends every value. `aggregateByKey` takes its `zero` by name, evaluated for each key of
-  each map partition, so a total may be a mutable collection that no two tasks share.
+  each map partition. A total crosses from one thread to another, so it is an immutable value.
 - **The hash partitioner spreads the hash first.** An integer hashes to itself, so keys that are all
   multiples of the partition count would share one partition; the hash is multiplied by an odd constant
   and the product's high half, which is never negative, is taken modulo the count.
@@ -141,6 +141,41 @@ The steps are in `keyed.avin`, the partitioners in `partitioner.avin`, the shuff
   the count is all that two steps must share to need no shuffle between them. `mapValues` is a step of
   its own because it keeps every record's partition, which `map` may not.
 
+### Running in parallel (decided 2026-12-21)
+
+`Parallel`, `Sequential` and `chosenExecutor` are in `executor.avin`.
+
+- **`Parallel(workers)` starts up to `workers` lightweight threads for each stage**, no more than the
+  stage has tasks, and each takes the next task not yet started from a shared counter. So uneven
+  partitions balance themselves, and at most `workers` partitions are being read at once: a plan of
+  3,000 partitions does not hold 3,000 in memory. The default is a worker for each processor. The
+  runtime runs no more threads at once than `AVIN_WORKERS` allows, whatever number is given here.
+- **What a plan holds is sendable.** Every function in a step is a `@sendable` function and every
+  record type is `Sendable`, so the compiler refuses a step that two threads could disturb, where the
+  step is written and naming the capture. The check does not know which executor will run the plan, so
+  it holds under `Sequential` too. For a program it means:
+  - a step may not capture a `var`, a `Buffer`, an `Array`, a mutable map or an object with a `var`
+    field, nor reach a module-level one through a function it calls. An immutable copy (`toVector`)
+    may be captured; a count shared by the steps is an `Atomic`, a shared collection a `Mutex`.
+  - a function taken as a parameter and passed on to a step is marked `@sendable` itself, and a
+    generic function over datasets bounds its record type, `[T: Sendable]`.
+  - records, keys, and the totals of `aggregateByKey` are immutable values. A `Buffer` that never
+    leaves its task, as inside `mapPartitions`, is allowed.
+- **A map task hands on its blocks as `Vector`s.** It fills a `Buffer` for each output partition and
+  copies each once when the task ends, since a `Buffer` may not leave the thread that fills it.
+- **The program chooses when it starts.** `chosenExecutor()` reads `THRESH_WORKERS`: `sequential`, or
+  a number of workers from 1 up; anything else, the empty string included, is an `Err` quoting the
+  value. **Unset is parallel**: a program that asks for the choice wants the machine's processors, the
+  answer is the same either way, and the reference run is the one worth asking for by name. An action
+  given no executor at all still runs under `Sequential`.
+- **A failed task stops the program.** A trap in a thread ends the program and `join` never answers,
+  so an executor on threads cannot make a task's trap a value naming its stage and partition. An
+  action that answers a `Result` waits for avin to let the joining thread observe the trap. It is then
+  to start no task after a failure, wait for the running ones, and report the first failure in task
+  order among those that ran.
+- **No retries.** On one machine a task that failed fails again: it reads the same input and runs the
+  same code. A retry belongs to stage 5, where a lost worker is a reason to run a task elsewhere.
+
 ### Files (decided 2026-12-21)
 
 `textFile`, `textFiles` and `saveAsTextFile` are in `files.avin`, `csvFile` in `csv.avin`.
@@ -158,7 +193,7 @@ The steps are in `keyed.avin`, the partitioners in `partitioner.avin`, the shuff
   not be read, a glob that finds nothing, a CSV header that is not CSV (`IoError | CsvError`).
   `saveAsTextFile` is an action, so its write errors are its own `Err`. A file that stops being readable
   between the two is a trap naming the file: every step's stream would otherwise have to carry a
-  `Result`. The parallel executor turns that trap into a failed task's error value.
+  `Result`.
 - **A malformed CSV row is a record**, `Err(BadRow)` in its place, so the program drops, counts or
   refuses bad rows with the ordinary steps. It names the row's byte offset, not its line number, which a
   partition cannot know without reading everything before it.
@@ -203,8 +238,8 @@ Stated as contracts and tested as properties across executors:
   partition, with the order of partitions the executor's.
 
 The laws are checked by `tests/laws.avin` on generated inputs at every partition count from 1 to
-12, under `Sequential` and under a test executor that runs the partitions backwards. The shuffle's
-laws take a second partition count for its output.
+12, under `Sequential`, under a test executor that runs the partitions backwards, and under `Parallel`
+with 1, 2 and 16 workers. The shuffle's laws take a second partition count for its output.
 
 ## Open questions
 

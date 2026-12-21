@@ -1,0 +1,216 @@
+module tests
+
+import avin.fs
+import avin.process.{env, processors}
+import avin.testing.assertRefused
+import avin.threads.{Atomic, WaitGroup}
+
+import dev.avinlang.thresh.{
+  Executor, InvalidWorkers, Parallel, Sequential, WorkersVariable, chosenExecutor, executorFor,
+  parallelize, textFile, textFiles,
+}
+
+// Work that keeps a processor busy for longer the larger `n` is.
+busy(n: int) -> long = (1..n).iterator().foldLeft(long(1), (x, k) -> x *% 31 +% long(k))
+
+@test("no tasks give no results, and run nothing")
+noTasks()
+  val calls = Calls()
+  assertEq(Parallel(4).runTasks(0, index -> calls.seen(index)), Vector.empty[int]())
+  assertEq(calls.count, 0)
+
+@test("one task runs once, however many workers there are")
+oneTask()
+  val calls = Calls()
+  assertEq(Parallel(8).runTasks(1, index -> calls.seen(s"task $index")), ["task 0"])
+  assertEq(calls.count, 1)
+
+@test("every task runs once and the results come back in task order")
+taskOrder()
+  for workers in [1, 2, 3, 8, 100]
+    val calls = Calls()
+    val results = Parallel(workers).runTasks(50, index -> calls.seen(index * 10))
+    assertEq(results, Vector.tabulate(50, index -> index * 10))
+    assertEq(calls.count, 50)
+
+@test("tasks of uneven length still answer in task order")
+unevenTasks()
+  val results = Parallel(4).runTasks(40, index ->
+    _ = busy((40 - index) * 5000)
+    index)
+  assertEq(results, (0..<40).toVector)
+
+@test("no more tasks run at once than there are workers")
+tasksAtOnce()
+  for workers in [1, 2, 5]
+    val running = Atomic(0)
+    val most = Atomic(0)
+    _ = Parallel(workers).runTasks(3000, index ->
+      val now = running.add(1)
+      _ = most.update(before -> before.max(now))
+      _ = busy(index % 7 * 300)
+      running.sub(1))
+    assertEq(running.load(), 0)
+    assert(1 <= most.load() <= workers, s"${most.load()} tasks ran at once under $workers workers")
+
+@test("tasks run at the same time: each waits until all have started")
+tasksOverlap()
+  val waiting = WaitGroup()
+  waiting.add(4)
+  val met = Parallel(4).runTasks(4, _ ->
+    waiting.done()
+    waiting.waitFor(long(20000)))
+  assertEq(met, [true, true, true, true])
+
+@test("a worker held up by a long task leaves the rest to the others")
+idleWorkersTakeMore()
+  val rest = WaitGroup()
+  rest.add(99)
+  val results = Parallel(2).runTasks(100, index ->
+    if index == 0 then rest.waitFor(long(20000))
+    else
+      rest.done()
+      true)
+  assert(results(0), "the other worker did not run the 99 other tasks")
+
+@test("a stage starts only when the one before it has finished")
+stagesInTurn()
+  val mapped = Calls()
+  val early = Calls()
+  val counts = parallelize(1..1000, 20).map(x -> mapped.seen((x % 10, 1))).reduceByKey(
+    (a, b) -> a + b
+  ).map(record ->
+    if mapped.count < 1000 then _ = early.seen(record)
+    record)
+  assertEq(counts.count(executor = Parallel(8)), long(10))
+  assertEq(early.count, 0)
+
+@test("a parallel executor has a worker for each processor unless told")
+defaultWorkers()
+  assertEq(Parallel().workers, processors())
+  assertEq(Parallel(3).workers, 3)
+
+@test("an executor with no workers is refused", should_trap: "at least one worker, not 0")
+noWorkers()
+  _ = Parallel(0)
+
+// How many workers `executor` has, or `None` where it runs tasks in turn.
+workersOf(executor: Executor) -> Option[int] = executor match
+  parallel: Parallel -> Some(parallel.workers)
+  _ -> None
+
+@test("a setting names the sequential executor or a number of workers")
+settings()
+  assertEq(executorFor("sequential").map(workersOf), Ok(None))
+  assertEq(executorFor("1").map(workersOf), Ok(Some(1)))
+  assertEq(executorFor("18").map(workersOf), Ok(Some(18)))
+
+@test("a setting that names no executor is an error value that quotes it")
+badSettings()
+  for setting in ["", "0", "-4", "four", "2.5", "Sequential", "99999999999"]
+    assert(executorFor(setting) is Err(InvalidWorkers(_)), s"\"$setting\" was taken")
+  assertEq(
+    executorFor("four").err.get.message,
+    "THRESH_WORKERS is \"four\"; it must be `sequential` or a number of workers from 1 up",
+  )
+
+@test("the chosen executor is the environment's, and parallel without one")
+chosen()
+  val expected = env(WorkersVariable) match
+    Some(setting) -> executorFor(setting).map(workersOf)
+    None -> Ok(Some(processors()))
+  assertEq(chosenExecutor().map(workersOf), expected)
+
+@test("a shuffle answers the same records in the same order on every run")
+repeatedRuns()
+  val words = parallelize(1..2000, 37).map(x -> (x *% 7919 % 101, s"$x;"))
+  val joined = words.reduceByKey((a, b) -> a + b, 11).join(words.distinct(5), 9)
+  val expected = joined.collect()
+  val sorted = words.sortByKey(8).collect()
+  for run in 1..60
+    val runner = Parallel(run % 12 + 1)
+    assertEq(joined.collect(executor = runner), expected)
+    assertEq(words.sortByKey(8).collect(executor = runner), sorted)
+
+@test("files are read and written by many tasks at once")
+filesInParallel() = inTempDir(dir ->
+  val lines = Vector.tabulate(20000, n -> s"line $n of the file, řádek")
+  fs.writeText(s"$dir/in.txt", lines.mkString("\n")).ok.get
+  val runner = Parallel(8)
+  val read = textFile(s"$dir/in.txt", 100).ok.get
+  read.saveAsTextFile(s"$dir/out", executor = runner).ok.get
+  assertEq(fs.listDir(s"$dir/out").ok.get.length, 100)
+  assertEq(textFiles(s"$dir/out").ok.get.collect(executor = runner), lines))
+
+// Ten records in ten partitions, the seventh of which `f` refuses.
+refusing(x: int) -> int = if x == 7 then fail("seven is refused") else x
+
+@test("a trap in a map stage stops the program", should_trap: "seven is refused")
+mapStageTraps()
+  val pairs = parallelize(1..10, 10).map(x -> (x % 2, refusing(x)))
+  _ = pairs.reduceByKey((a, b) -> a + b).collect(executor = Parallel(3))
+
+@test("a trap in a reduce stage stops the program", should_trap: "odd total")
+reduceStageTraps()
+  val totals = parallelize(1..10, 10).map(x -> (x % 2, x)).reduceByKey(
+    (a, b) -> if (a + b) % 2 == 1 then fail("odd total") else a + b
+  )
+  _ = totals.groupByKey().collect(executor = Parallel(3))
+
+@test("a trap in the last stage stops the program", should_trap: "seven is refused")
+lastStageTraps()
+  _ = parallelize(1..10, 10).map(refusing).collect(executor = Parallel(3))
+
+// What a snippet needs to make a dataset.
+val snippetImports = "import dev.avinlang.thresh.parallelize\n\n"
+
+@test("a step may not capture a var, which two tasks could change")
+capturedVar()
+  assertRefused(
+    snippetImports + "total() -> int\n"
+      + "  var sum = 0\n"
+      + "  parallelize([1, 2], 2).foreach(x -> sum += x)\n"
+      + "  sum\n",
+    "sum",
+    5,
+  )
+
+@test("a step may not capture a mutable collection")
+capturedBuffer()
+  assertRefused(
+    snippetImports + "gather() -> int\n"
+      + "  val seen = Buffer[int]()\n"
+      + "  parallelize([1, 2], 2).foreach(x -> seen.addOne(x))\n"
+      + "  seen.length\n",
+    "an immutable copy (`toVector`) is sendable",
+    5,
+  )
+
+@test("a step may not reach a module's var through a function")
+reachedModuleVar()
+  assertRefused(
+    snippetImports + "var hits = 0\n\n"
+      + "record(x: int) = hits += x\n\n"
+      + "tally() = parallelize([1, 2], 2).foreach(x -> record(x))\n",
+    "hits",
+    7,
+  )
+
+@test("records are immutable: a dataset of buffers is refused")
+mutableRecords()
+  assertRefused(
+    snippetImports + "buffers() = parallelize([1, 2], 2).map(x -> Buffer[int](x))\n",
+    "Sendable",
+    3,
+  )
+
+@test("steps share a count through an Atomic")
+sharedAtomic()
+  val sum = Atomic(0)
+  parallelize(1..100, 9).foreach(x -> _ = sum.add(x), executor = Parallel(4))
+  assertEq(sum.load(), 5050)
+
+@test("the example in Parallel's documentation")
+parallelExample()
+  val squares = parallelize(1..1000, 16).map(n -> n * n)
+  assertEq(squares.reduce((a, b) -> a + b, executor = Parallel(4)), 333833500)

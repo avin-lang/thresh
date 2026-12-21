@@ -1,6 +1,6 @@
 module tests
 
-import dev.avinlang.thresh.{Dataset, parallelize, partitionCount}
+import dev.avinlang.thresh.{Dataset, Executor, parallelize, partitionCount}
 
 // No records, in three partitions.
 noPairs() -> Dataset[(string, int)] = parallelize(Vector.empty[(string, int)](), 3)
@@ -10,37 +10,37 @@ fruit() -> Dataset[(string, int)] =
   parallelize([("fig", 1), ("apple", 2), ("fig", 3), ("pear", 4), ("fig", 5)], 2)
 
 // How many records each partition of `dataset` holds.
-sizesOf[T](dataset: Dataset[T]) -> Vector[int] =
+sizesOf[T: Sendable](dataset: Dataset[T], using executor: Executor) -> Vector[int] =
   dataset.mapPartitions(part -> Iterator.single(part.size)).collect()
 
 @test("mapValues, keys and values keep the records' order")
-narrowKeyed()
+narrowKeyed() = underEveryExecutor
   assertEq(fruit().mapValues(n -> n * 10).collect().take(2), [("fig", 10), ("apple", 20)])
   assertEq(fruit().keys.collect(), ["fig", "apple", "fig", "pear", "fig"])
   assertEq(fruit().values.collect(), [1, 2, 3, 4, 5])
   assertEq(noPairs().mapValues(n -> n + 1).count() + noPairs().keys.count(), long(0))
 
 @test("reduceByKey combines each key's values in order")
-reduceByKeyValues()
+reduceByKeyValues() = underEveryExecutor
   assertEq(
     fruit().mapValues(n -> s"$n").reduceByKey((a, b) -> a + b).collect().sorted,
     [("apple", "2"), ("fig", "135"), ("pear", "4")],
   )
 
 @test("reduceByKey never calls its function for keys met once")
-reduceByKeySingles()
+reduceByKeySingles() = underEveryExecutor
   val ds = parallelize([("a", 1), ("b", 2)], 2).reduceByKey((_, _) -> fail("nothing to combine"))
   assertEq(ds.collect().sorted, [("a", 1), ("b", 2)])
 
 @test("groupByKey gathers each key's values in order")
-groupByKeyValues()
+groupByKeyValues() = underEveryExecutor
   assertEq(
     fruit().groupByKey().collect().sorted,
     [("apple", [2]), ("fig", [1, 3, 5]), ("pear", [4])],
   )
 
 @test("aggregateByKey totals into another type")
-aggregateByKeyValues()
+aggregateByKeyValues() = underEveryExecutor
   val spread = fruit().aggregateByKey(
     (0, 0),
     ((count, sum), n) -> (count + 1, sum + n),
@@ -49,23 +49,23 @@ aggregateByKeyValues()
   assertEq(spread.collect().sorted, [("apple", (1, 2)), ("fig", (3, 9)), ("pear", (1, 4))])
 
 @test("distinct keeps one of each record, within and across partitions")
-distinctRecords()
+distinctRecords() = underEveryExecutor
   assertEq(parallelize([3, 1, 3, 2, 1, 3], 3).distinct().collect().sorted, [1, 2, 3])
   assertEq(parallelize(["x"].take(0), 2).distinct().collect(), Vector.empty[string]())
   assertEq(parallelize([("a", 1), ("a", 2), ("a", 1)], 2).distinct().count(), long(2))
 
 @test("sortByKey orders keys and keeps equal keys in their order")
-sortByKeyStable()
+sortByKeyStable() = underEveryExecutor
   val sorted = fruit().sortByKey(3)
   assertEq(sorted.collect(), [("apple", 2), ("fig", 1), ("fig", 3), ("fig", 5), ("pear", 4)])
 
 @test("sortByKey sorts descending by a reversed key")
-sortDescending()
+sortDescending() = underEveryExecutor
   val sorted = fruit().map(((name, n)) -> (Reverse(n), name)).sortByKey()
   assertEq(sorted.values.collect(), ["fig", "pear", "fig", "apple", "fig"])
 
 @test("sortByKey divides distinct keys evenly, whatever order they come in")
-sortBalanced()
+sortBalanced() = underEveryExecutor
   val g = Samples(5)
   val keys = Vector.tabulate(
     20000,
@@ -77,7 +77,7 @@ sortBalanced()
     for size in sizesOf(sorted) do assert((size - 4000).abs < 800, s"$size of 20000 records")
 
 @test("every shuffle of an empty dataset is empty and has its partitions")
-emptyShuffles()
+emptyShuffles() = underEveryExecutor
   val none = noPairs()
   val shuffled = [
     none.reduceByKey((a, b) -> a + b, 4),
@@ -92,14 +92,14 @@ emptyShuffles()
     assertEq(sizesOf(ds), [0, 0, 0, 0])
 
 @test("input partitions that hold nothing change no answer")
-emptyInputPartitions()
+emptyInputPartitions() = underEveryExecutor
   val sparse = parallelize([("b", 1), ("a", 2), ("b", 3)], 9).filter(((_, n)) -> n != 2)
   assertEq(sparse.reduceByKey((a, b) -> a + b).collect(), [("b", 4)])
   assertEq(sparse.groupByKey(2).collect(), [("b", [1, 3])])
   assertEq(sparse.sortByKey(2).collect(), [("b", 1), ("b", 3)])
 
 @test("one key shuffles into one partition")
-oneKey()
+oneKey() = underEveryExecutor
   val same = parallelize(1..100, 6).map(x -> ("only", x))
   assertEq(same.reduceByKey((a, b) -> a + b, 5).collect(), [("only", 5050)])
   assertEq(same.groupByKey(5).collect(), [("only", (1..100).toVector)])
@@ -107,7 +107,7 @@ oneKey()
   assertEq(sizesOf(same.sortByKey(5)), [100, 0, 0, 0, 0])
 
 @test("more partitions than keys leaves the rest empty")
-morePartitionsThanKeys()
+morePartitionsThanKeys() = underEveryExecutor
   assertEq(sizesOf(fruit().reduceByKey((a, b) -> a + b, 50)).sum, 3)
   assertEq(sizesOf(fruit().sortByKey(50)).length, 50)
   assertEq(fruit().sortByKey(50).keys.distinct(40).count(), long(3))
@@ -123,14 +123,14 @@ defaultPartitionCounts()
   assertEq(partitionCount(two.cogroup(noPairs(), 1)), 1)
 
 @test("shuffles follow shuffles")
-chainedShuffles()
+chainedShuffles() = underEveryExecutor
   val byCount = fruit().mapValues(_ -> 1).reduceByKey((a, b) -> a + b).map(
     ((name, n)) -> (n, name)
   ).groupByKey(4).mapValues(names -> names.sorted).sortByKey(2)
   assertEq(byCount.collect(), [(1, ["apple", "pear"]), (3, ["fig"])])
 
 @test("a shuffled dataset is an ordinary value: it unions and joins with itself")
-shuffledTwice()
+shuffledTwice() = underEveryExecutor
   val counts = fruit().reduceByKey((a, b) -> a + b)
   assertEq(counts.union(counts).count(), long(6))
   assertEq(counts.join(counts).values.map(((a, b)) -> a - b).collect(), [0, 0, 0])
@@ -144,7 +144,7 @@ shuffleShape()
   assertEq(shape, "reduce by key, 2 to 4")
 
 @test("the example in reduceByKey's documentation")
-wordCount()
+wordCount() = underEveryExecutor
   val words = parallelize(["to", "be", "or", "not", "to", "be"], 2)
   val counts = words.map(w -> (w, 1)).reduceByKey((a, b) -> a + b)
   assertEq(counts.sortByKey().collect(), [("be", 2), ("not", 1), ("or", 1), ("to", 2)])

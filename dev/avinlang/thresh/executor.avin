@@ -1,24 +1,102 @@
+// Runs plans: one task after another, or many at once on the machine's processors.
 module dev.avinlang.thresh
+
+import avin.process.{env, processors}
+import avin.threads.{Atomic, scope}
 
 // Runs the tasks a plan is made of.
 //
 // An executor decides when and where each task runs, never what it computes: that is [finalStage]'s.
 // Every executor gives the answer [Sequential] gives.
+//
+// A task may run on another thread, so it holds nothing that two threads could change, and neither do
+// the results it hands back.
 trait Executor
   // The results of `task(0)` up to `task(count - 1)`, in that order, each task run once.
-  runTasks[R](count: int, task: (int) -> R) -> Vector[R]
+  runTasks[R: Sendable](count: int, @sendable task: (int) -> R) -> Vector[R]
 
   // `task` applied to each partition of `dataset` and its number, the results in partition order. The
   // stages before the plan's last one run first, once each.
-  runNumbered[T, R](dataset: Dataset[T], task: (int, Iterator[T]) -> R) -> Vector[R]
+  runNumbered[T: Sendable, R: Sendable](
+      dataset: Dataset[T],
+      @sendable task: (int, Iterator[T]) -> R,
+  ) -> Vector[R]
     val stage = finalStage(dataset, executor = self)
     runTasks(stage.partitions, index -> task(index, stage.open(index)))
 
   // `task` applied to each partition of `dataset`, the results in partition order.
-  runPartitions[T, R](dataset: Dataset[T], task: (Iterator[T]) -> R) -> Vector[R] =
-    runNumbered(dataset, (_, part) -> task(part))
+  runPartitions[T: Sendable, R: Sendable](
+      dataset: Dataset[T],
+      @sendable task: (Iterator[T]) -> R,
+  ) -> Vector[R] = runNumbered(dataset, (_, part) -> task(part))
 
 // The executor that runs one task after another on the calling thread. It defines what a plan means,
 // and is the one an action uses when no other is given.
 object Sequential: Executor
-  override runTasks[R](count: int, task: (int) -> R) -> Vector[R] = Vector.tabulate(count, task)
+  override runTasks[R: Sendable](count: int, @sendable task: (int) -> R) -> Vector[R] =
+    Vector.tabulate(count, task)
+
+// The executor that runs up to `workers` tasks at once, each worker a lightweight thread. Without a
+// number it has one worker for each processor.
+//
+// A worker that finishes a task takes the next one not yet started, so a long task holds up one worker
+// and not the others, and only the partitions being worked on are in memory. A task that traps stops
+// the program, as a trap in any thread does.
+//
+// ```
+// val squares = parallelize(1..1000, 16).map(n -> n * n)
+// println(squares.reduce((a, b) -> a + b, executor = Parallel(4))) // 333833500
+// ```
+class Parallel(val workers: int = processors()): Executor
+  require(workers > 0, s"a parallel executor needs at least one worker, not $workers")
+
+  override runTasks[R: Sendable](count: int, @sendable task: (int) -> R) -> Vector[R]
+    val started = Atomic(0)
+    val results = Vector.tabulate(count, _ -> Atomic[Option[R]](None))
+    scope(threads ->
+      for _ in 0..<min(workers, count)
+        threads.spawn(() -> takeTasks(started, results, task)))
+    results.map(result -> result.load().get)
+
+// One worker's share of a stage: takes the next task until all are `started`, and puts what each answers
+// at its task's place in `results`.
+private takeTasks[R: Sendable](
+    started: Atomic[int],
+    results: Vector[Atomic[Option[R]]],
+    @sendable task: (int) -> R,
+)
+  var index = started.add(1) - 1
+  while index < results.length
+    results(index).store(Some(task(index)))
+    index = started.add(1) - 1
+
+// The environment variable [chosenExecutor] reads.
+val WorkersVariable = "THRESH_WORKERS"
+
+// The executor the environment variable `THRESH_WORKERS` asks for, so that one compiled program runs
+// either way: `sequential` is [Sequential], a number is [Parallel] with that many workers, and with the
+// variable unset there is a worker for each processor.
+//
+// ```
+// main() -> Result[unit, InvalidWorkers]
+//   given executor: Executor = chosenExecutor()?
+//   println(parallelize(1..1000, 16).count())
+//   Ok(())
+// ```
+chosenExecutor() -> Result[Executor, InvalidWorkers] = env(WorkersVariable) match
+  Some(setting) -> executorFor(setting)
+  None -> Ok(Parallel())
+
+// The executor `setting` asks for, as [chosenExecutor] reads it.
+executorFor(setting: string) -> Result[Executor, InvalidWorkers] = setting match
+  "sequential" -> Ok(Sequential)
+  _ -> setting.toIntOption() match
+    Some(workers) if workers > 0 -> Ok(Parallel(workers))
+    _ -> Err(InvalidWorkers(setting))
+
+// A value of `THRESH_WORKERS` that names no executor.
+data InvalidWorkers(setting: string)
+
+impl Error for InvalidWorkers
+  message -> string =
+    s"$WorkersVariable is \"$setting\"; it must be `sequential` or a number of workers from 1 up"

@@ -46,7 +46,7 @@ textFiles(pattern: string, partitionsPerFile: int) -> Result[Dataset[string], Io
   requireSplits(partitionsPerFile)
   splitFiles(pattern, _ -> partitionsPerFile).map(textOf)
 
-impl[T: Display] Dataset[T]
+impl[T: Display & Sendable] Dataset[T]
   // Writes each record as a line of text, partition `i` to the file `part-i` (`part-00000`, …) of the
   // new directory `dir`, as the partition is read.
   //

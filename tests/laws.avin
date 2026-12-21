@@ -58,9 +58,9 @@ takeLaw()
 @test("law: foreach visits each record collect answers once, in any order of partitions")
 foreachLaw()
   forAll(67, (items, p, executor) ->
-    val seen = Buffer[int]()
-    parallelize(items, p).filter(x -> x != 0).foreach(x -> seen.addOne(x), executor = executor)
-    assertEq(seen.toVector.sorted, items.filter(x -> x != 0).sorted))
+    val seen = Trace[int]()
+    parallelize(items, p).filter(x -> x != 0).foreach(x -> seen.note(x), executor = executor)
+    assertEq(seen.all.sorted, items.filter(x -> x != 0).sorted))
 
 @test("law: union collects as the concatenation, whatever each side's partitions")
 unionLaw()
@@ -99,7 +99,7 @@ forAllPairs(seed: long, law: (Vector[(int, string)], int, int, Executor) -> unit
     law(pairs, p, maxPartitions + 1 - p, executor))
 
 // The records of each partition of `dataset`.
-partitionsOf[T](dataset: Dataset[T], executor: Executor) -> Vector[Vector[T]] =
+partitionsOf[T: Sendable](dataset: Dataset[T], executor: Executor) -> Vector[Vector[T]] =
   dataset.mapPartitions(part -> Iterator.single(part.toVector)).collect(executor = executor)
 
 @test("law: a shuffle loses and duplicates no record")
