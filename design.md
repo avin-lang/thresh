@@ -16,16 +16,14 @@ partition that owns its key.
    tick a box is not a use. A gap or bug in avin found here is reported to the avin session, never
    worked around.
 
-Its single-machine core, polished, is the closing chapter of the book *Abstraction, Versatility,
-Intuition, Naturalness: The Avin Language for Working Programmers* (`edadma/tour`). That chapter's
-shuffle figure, drawn from a traced run, is the book's cover. So the core's code has to read well
-enough to be printed and explained.
+thresh stands on its own: the avin tour book closes with a different program (user, 2026-12-21). The
+code still has to read well enough to be learned from.
 
 ## The first milestone: useful in its own right (user, 2026-12-21)
 
 *"I should be able to write a serious program in avin that processes a huge amount of data, and run
 the program the normal way and then under thresh, and see a speedup."* thresh is worked on until
-this holds; the book waits for it. Concretely:
+this holds. Concretely:
 
 - **Inputs larger than memory.** A source reads files lazily, a partition at a time, by byte ranges
   split on line boundaries; nothing requires the whole dataset in memory. A shuffle that outgrows
@@ -55,7 +53,6 @@ this holds; the book waits for it. Concretely:
 | 6 | Operations | modelled on marshal: a daemon and CLI (`submit`, `ls`, `status`, `tail`, `kill`, `history`, `stats`), `thresh top`, a JSON events stream, a remote API; memory per stage **learned from past runs**, the way marshal learns per owner and kind; a web dashboard on the same API |
 
 The milestone above needs stages 1–3, file sources that stream, spilling, and the benchmark suite.
-The book takes stages 1–3 and the REPL from stage 4.
 
 ## Work order (items, one agent each)
 
