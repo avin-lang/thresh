@@ -2,11 +2,11 @@
 module dev.avinlang.thresh
 
 import avin.fs
-import avin.io.{Close, IoError, NotFound}
+import avin.io.{IoError, NotFound}
 
 // How many bytes of a file a partition covers when the program does not say how many partitions it
 // wants: 32 MiB.
-val DefaultSplitBytes: long = 33554432
+val DefaultSplitBytes = long(32 * 1024 * 1024)
 
 // How many partitions a file of `bytes` bytes is given by default: one for every
 // [DefaultSplitBytes] or part of it, and one for an empty file.
@@ -113,53 +113,36 @@ private textOf(splits: Vector[Split]) -> Dataset[string] = linesOf(splits).map(l
 
 // The lines of `splits`, a partition for each split.
 private linesOf(splits: Vector[Split]) -> Dataset[Line] =
-  Source(splits.length, index -> SplitLines(splits(index)))
+  Source(splits.length, index -> Iterator.unfold(splits(index), nextBlock).flatMap(lines -> lines))
 
-// Reads the lines that start inside `split`, one at a time. The file is opened when the first line is
-// asked for and closed after the last.
-private class SplitLines(val split: Split): Iterator[Line], Close
-  private var file: Option[fs.File] = None
-  private var ahead: Option[Line] = None
-  private var finished = false
+// How many bytes of a split are read at a time: 256 KiB.
+private val BlockBytes = long(256 * 1024)
 
-  override hasNext() -> bool
-    if ahead.isEmpty && !finished then ahead = read()
-    ahead.isDefined
-
-  override next() -> Line
-    if !hasNext() then fail("no line is left in the split")
-    val line = ahead.get
-    ahead = None
-    line
-
-  override close() -> Result[unit, IoError]
-    finished = true
-    file match
-      Some(open) -> open.close()
-      None -> Ok(())
-
-  // The next line that starts inside the split; the first failure to read is a trap.
-  private read() -> Option[Line] = readLine() match
-    Ok(Some(line)) -> Some(line)
-    Ok(None) ->
-      _ = close()
-      None
+// The lines that start in the first [BlockBytes] of `split`, and the split after them, or `None` for an
+// empty split. A file that cannot be read is a trap.
+//
+// The file is open only while a block is read, so a stream left half read holds no file open.
+private nextBlock(split: Split) -> Option[(Vector[Line], Split)]
+  if split.start >= split.end then return None
+  readBlock(split) match
+    Ok((lines, end)) -> Some((lines, Split(split.file, end, split.end)))
     Err(error) -> fail(error.message)
 
-  private readLine() -> Result[Option[Line], IoError]
-    val source = opened()?
-    val offset = source.position()?
-    if offset >= split.end then return Ok(None)
-    Ok(source.readLine()?.map(text -> Line(offset, text)))
-
-  // The file, standing at the first line that starts inside the split.
-  private opened() -> Result[fs.File, IoError]
-    if file is Some(open) then return Ok(open)
-    val source = fs.open(split.file)?
-    file = Some(source)
-    if split.start > 0
-      // Reading on from the byte before the split passes the line that byte belongs to, and only its
-      // line end where the split starts a line.
-      source.seek(split.start - 1)?
-      _ = source.readLine()?
-    Ok(source)
+// The lines that start in the first [BlockBytes] of `split`, and the offset after the last of them.
+private readBlock(split: Split) -> Result[(Vector[Line], long), IoError]
+  val file = fs.open(split.file)?
+  defer file.close()
+  if split.start > 0
+    // Reading on from the byte before the split passes the line that byte belongs to, and only its
+    // line end where the split starts a line.
+    file.seek(split.start - 1)?
+    _ = file.readLine()?
+  val stop = split.end.min(split.start + BlockBytes)
+  val lines = Buffer[Line]()
+  var offset = file.position()?
+  while offset < stop
+    file.readLine()? match
+      Some(text) -> lines.append(Line(offset, text))
+      None -> return Ok((lines.toVector, split.end))
+    offset = file.position()?
+  Ok((lines.toVector, offset))

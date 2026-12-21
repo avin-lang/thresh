@@ -6,7 +6,7 @@ turns it into a plan, splits the data into partitions, runs every step on all pa
 shuffles records between workers by key, and hands back the result.
 
 ```
-textFiles("books/*.txt")
+textFiles("books/*.txt")?
   .flatMap(words)
   .map(w -> (w, 1))
   .reduceByKey(_ + _)

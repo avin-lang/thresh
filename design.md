@@ -50,7 +50,7 @@ this holds; the book waits for it. Concretely:
 | 1 | Plans and narrow steps (and the optimizer: plan rewrites by deep pattern matching) | `Dataset[T]`; sources (`parallelize`, `textFile(s)`, CSV, SIFT); `map`, `filter`, `flatMap`, `mapPartitions`, `union`, `sample`; actions `collect`, `count`, `reduce`, `fold`, `take`, `foreach`, `save`; a sequential executor that defines the meaning every later executor must match |
 | 2 | The shuffle | key-value datasets; a hash partitioner and a range partitioner; `groupByKey`, `reduceByKey`, `aggregateByKey`, `sortByKey`, `distinct`, `join` (inner, left, right, full), `cogroup`; splitting the plan into stages at each shuffle |
 | 3 | Parallel execution | executors on lightweight threads and on actors; tasks; a failed task as an error value naming its stage and partition; retries; `cache`; the optional **trace** (each record's partition slot and reducer slot) that draws the shuffle figure |
-| 4 | Working with it | a REPL session with thresh ready (like `spark-shell`); a terminal progress line per stage; `explain()` printing the plan; metrics (time, records, shuffle bytes, skew per stage) |
+| 4 | Working with it | a REPL session with thresh ready; a terminal progress line per stage; `explain()` printing the plan; metrics (time, records, shuffle bytes, skew per stage) |
 | 5 | Distributed | a driver and workers over the network; the network shuffle; worker loss and recomputation from the plan |
 | 6 | Operations | modelled on marshal: a daemon and CLI (`submit`, `ls`, `status`, `tail`, `kill`, `history`, `stats`), `thresh top`, a JSON events stream, a remote API; memory per stage **learned from past runs**, the way marshal learns per owner and kind; a web dashboard on the same API |
 
@@ -85,11 +85,12 @@ over it never needs a cast.
 - **A partition is a stream.** `openPartition(dataset, i)` answers an `Iterator[T]` built from the
   source's own `open(i)` through each step, reading the source only as far as it is read. Nothing
   holds a partition in memory unless a step or an action asks for it (`collect`, `take`). A file
-  source (work order 2) is a `Source` whose `open(i)` reads byte range `i`; nothing else changes.
+  source is a `Source` whose `open(i)` reads byte range `i`; nothing else changes.
 - **Meaning and scheduling are apart.** `partitionCount` and `openPartition` define what every
   partition holds. An `Executor` only decides when and where each partition runs:
-  `runPartitions(dataset, task)` applies `task` to every partition's stream and answers the results
-  in partition order. `Sequential` runs them one after another and is the reference. Every action
+  its one abstract method, `runTasks(count, task)`, runs `task(0)` to `task(count - 1)` and answers the
+  results in that order; `runPartitions(dataset, task)`, written on it, applies `task` to every
+  partition's stream. A task that needs its partition's number (`saveAsTextFile`) uses `runTasks`. `Sequential` runs them one after another and is the reference. Every action
   is a per-partition task plus a combination of the results in partition order, so the parallel
   executor (work order 4) has nothing to change in the actions.
 - **The executor is a contextual parameter** of every action, defaulting to `Sequential`: a program
@@ -97,6 +98,38 @@ over it never needs a cast.
 - **A shuffle (work order 3) is where this stops being enough**: its output partition `j` depends on
   every input partition. It will be a step whose `openPartition` reads a stage's materialized (later
   spilled) output, and the executor will run the stage before it; the narrow steps stay as they are.
+
+### Files (decided 2026-12-21)
+
+`textFile`, `textFiles` and `saveAsTextFile` are in `files.avin`, `csvFile` in `csv.avin`.
+
+- **A file is split into byte ranges, and a line belongs to the range its first byte is in.** A range
+  that does not start the file starts reading one byte early and passes one line, so it begins at the
+  first line that starts inside it; it reads its last line past its end. No line is split, so no
+  character is. One partition covers 32 MiB unless the program names a count.
+- **A split is read 256 KiB at a time, and the file is open only while a block is read.** A stream
+  left half read (`take`) holds no file open; with the file open for the life of the stream, `take(1)`
+  over 3,000 partitions ran out of descriptors where the process may open 64. Memory is one block and
+  its lines for each partition being read, whatever the file's size.
+- **Where errors surface.** What the program can act on is the `Err` of the call that makes the
+  dataset, which opens every file once to learn its size: a missing file, a directory, a file that may
+  not be read, a glob that finds nothing, a CSV header that is not CSV (`IoError | CsvError`).
+  `saveAsTextFile` is an action, so its write errors are its own `Err`. A file that stops being readable
+  between the two is a trap naming the file: every step's stream would otherwise have to carry a
+  `Result`. The parallel executor turns that trap into a failed task's error value.
+- **A malformed CSV row is a record**, `Err(BadRow)` in its place, so the program drops, counts or
+  refuses bad rows with the ordinary steps. It names the row's byte offset, not its line number, which a
+  partition cannot know without reading everything before it.
+- **A CSV row is one line.** A byte range cannot tell whether it starts inside a quoted field, so a
+  quoted field may not hold a line end. The first and last lines of such a row are `BadRow`s; a line
+  wholly inside the field can read as a row of its own.
+- **Bytes that are not UTF-8 become U+FFFD**, as in the standard library's own line reader.
+- **`saveAsTextFile` makes its directory** and refuses one that exists, so two runs never mix. A failure
+  leaves the files already written.
+- **SIFT waits for the sift package.** In full SIFT a positional row depends on the directives and
+  records before it, so a byte range cannot be read alone. SIFT Lines (sift's `stateless.md`) is made
+  for it, but its reader, `SiftReader(stateless = true)`, is not implemented; the full reader accepts
+  what the profile refuses, and then a record's meaning would depend on where the splits fall.
 
 ### `Dataset[T]` is invariant (decided 2026-12-21)
 

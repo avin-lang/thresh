@@ -3,6 +3,8 @@ module tests
 import avin.fs
 import avin.io.{AlreadyExists, IoError, IsADirectory, NotFound, PermissionDenied}
 
+import avin.process.{pid, residentBytes}
+
 import dev.avinlang.thresh.{
   Dataset, DefaultSplitBytes, Mapped, Source, defaultPartitions, openPartition, parallelize,
   partitionCount, textFile, textFiles,
@@ -99,9 +101,42 @@ readTwice() = withFile("a\nb\n", file ->
   val lines = textFile(file, 2).ok.get
   assertEq(lines.collect(), lines.collect()))
 
-@test("taking one line of each of many partitions does not run out of open files")
-manyPartitions() = withFile("line\n".repeat(5000), file ->
-  assertEq(textFile(file, 5000).ok.get.take(1), ["line"]))
+@test(
+  "lines are read once each across the blocks a split is read in, a line longer than a block too"
+)
+manyBlocks()
+  val wide = "é".repeat(300000)
+  val lines = Vector.tabulate(40000, n -> s"line $n") ++ [wide, "", "after", wide] ++
+    Vector.tabulate(40000, n -> s"more $n")
+  withFile(lines.mkString("\r\n"), file ->
+    for partitions in [1, 2, 3, 7, 40]
+      assertEq(textFile(file, partitions).ok.get.collect(), lines))
+
+@test("a partition left half read holds no file open")
+halfRead() = withFile("one\ntwo\n".repeat(2000), file ->
+  val lines = textFile(file, 40).ok.get
+  val before = fs.listDir("/dev/fd").ok.get.length
+  val streams = Vector.tabulate(40, index -> openPartition(lines, index))
+  val firsts = streams.map(part -> part.next())
+  assertEq(fs.listDir("/dev/fd").ok.get.length, before)
+  assertEq(firsts.length, 40)
+  assert(streams.forall(part -> part.hasNext())))
+
+@test("memory does not grow with the file")
+boundedMemory() = inTempDir(dir ->
+  val file = s"$dir/large.txt"
+  val out = fs.create(file).ok.get
+  val piece = ("x".repeat(1023) + "\n").repeat(1024)
+  for _ in 0..<192 do out.writeText(piece).ok.get
+  out.close().ok.get
+  val before = residentBytes(pid()).ok.get
+  var peak = before
+  var seen = 0
+  textFile(file, 3).ok.get.foreach(_ ->
+    seen += 1
+    if seen % 4096 == 0 then peak = peak.max(residentBytes(pid()).ok.get))
+  assertEq(seen, 192 * 1024)
+  assert(peak - before < long(64 * 1024 * 1024), s"resident memory grew by ${peak - before} bytes"))
 
 @test("a missing file is an error value")
 missingFile() = inTempDir(dir ->
