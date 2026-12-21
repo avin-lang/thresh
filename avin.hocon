@@ -1,10 +1,10 @@
 package {
   name = "thresh"
   version = "0.0.1"
-  avin = "0.0.80"
+  avin = "0.0.81"
   description = "A parallel data-processing engine: lazy typed pipelines over partitioned data, run in parallel with a shuffle by key"
 }
 
 dependencies {
-  csv { git = "github.com/avin-lang/csv", version = "0.0.1" }
+  csv { git = "github.com/avin-lang/csv", version = "0.0.2" }
 }

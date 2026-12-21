@@ -18,7 +18,7 @@ hashInRange()
   val codes = [long.MinValue, long.MinValue + 1, long(-1), long(0), long(1), long.MaxValue]
   for partitions in [1, 2, 3, 7, 64, 1000, int.MaxValue], code in codes
     val index = HashPartitioner[Hashed](partitions).indexOf(Hashed(code))
-    assert(index >= 0 && index < partitions, s"hash $code of $partitions partitions gives $index")
+    assert(index >= 0 and index < partitions, s"hash $code of $partitions partitions gives $index")
 
 @test("records whose keys have extreme hashes cross a shuffle")
 extremeHashesShuffle()

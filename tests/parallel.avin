@@ -48,7 +48,7 @@ tasksAtOnce()
     _ = Parallel(workers).runTasks(3000, index ->
       val now = running.add(1)
       _ = most.update(before -> before.max(now))
-      _ = busy(index % 7 * 300)
+      _ = busy(index rem 7 * 300)
       running.sub(1))
     assertEq(running.load(), 0)
     assert(1 <= most.load() <= workers, s"${most.load()} tasks ran at once under $workers workers")
@@ -77,7 +77,7 @@ idleWorkersTakeMore()
 stagesInTurn()
   val mapped = Calls()
   val early = Calls()
-  val counts = parallelize(1..1000, 20).map(x -> mapped.seen((x % 10, 1))).reduceByKey(
+  val counts = parallelize(1..1000, 20).map(x -> mapped.seen((x rem 10, 1))).reduceByKey(
     (a, b) -> a + b
   ).map(record ->
     if mapped.count < 1000 then _ = early.seen(record)
@@ -123,12 +123,12 @@ chosen()
 
 @test("a shuffle answers the same records in the same order on every run")
 repeatedRuns()
-  val words = parallelize(1..2000, 37).map(x -> (x *% 7919 % 101, s"$x;"))
+  val words = parallelize(1..2000, 37).map(x -> (x *% 7919 rem 101, s"$x;"))
   val joined = words.reduceByKey((a, b) -> a + b, 11).join(words.distinct(5), 9)
   val expected = joined.collect()
   val sorted = words.sortByKey(8).collect()
   for run in 1..60
-    val runner = Parallel(run % 12 + 1)
+    val runner = Parallel(run rem 12 + 1)
     assertEq(joined.collect(executor = runner), expected)
     assertEq(words.sortByKey(8).collect(executor = runner), sorted)
 
@@ -147,13 +147,13 @@ refusing(x: int) -> int = if x == 7 then fail("seven is refused") else x
 
 @test("a trap in a map stage stops the program", should_trap: "seven is refused")
 mapStageTraps()
-  val pairs = parallelize(1..10, 10).map(x -> (x % 2, refusing(x)))
+  val pairs = parallelize(1..10, 10).map(x -> (x rem 2, refusing(x)))
   _ = pairs.reduceByKey((a, b) -> a + b).collect(executor = Parallel(3))
 
 @test("a trap in a reduce stage stops the program", should_trap: "odd total")
 reduceStageTraps()
-  val totals = parallelize(1..10, 10).map(x -> (x % 2, x)).reduceByKey(
-    (a, b) -> if (a + b) % 2 == 1 then fail("odd total") else a + b
+  val totals = parallelize(1..10, 10).map(x -> (x rem 2, x)).reduceByKey(
+    (a, b) -> if (a + b) rem 2 == 1 then fail("odd total") else a + b
   )
   _ = totals.groupByKey().collect(executor = Parallel(3))
 

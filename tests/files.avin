@@ -135,7 +135,7 @@ boundedMemory() = inTempDir(dir ->
   val peak = Atomic(before)
   val seen = Atomic(0)
   textFile(file, 3).ok.get.foreach(_ ->
-    if seen.add(1) % 4096 == 0
+    if seen.add(1) rem 4096 == 0
       val now = residentBytes(pid()).ok.get
       _ = peak.update(most -> most.max(now)))
   assertEq(seen.load(), 192 * 1024)

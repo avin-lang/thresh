@@ -23,8 +23,10 @@ forAll(seed: long, law: (Vector[int], int, Executor) -> unit)
 @test("law: collect answers the records the same steps make of a vector")
 collectLaw()
   forAll(11, (items, p, executor) ->
-    val ds = parallelize(items, p).map(x -> x * 3).filter(x -> x % 2 == 0).flatMap(x -> [x, x + 1])
-    assertEq(ds.collect(executor = executor), items.map(x -> x * 3).filter(x -> x % 2 == 0).flatMap(x -> [x, x + 1])))
+    val ds = parallelize(items, p).map(x -> x * 3).filter(
+      x -> x rem 2 == 0
+    ).flatMap(x -> [x, x + 1])
+    assertEq(ds.collect(executor = executor), items.map(x -> x * 3).filter(x -> x rem 2 == 0).flatMap(x -> [x, x + 1])))
 
 @test("law: count does not depend on partitions or executor")
 countLaw()
@@ -95,7 +97,7 @@ mapFusionLaw()
 // where its record was. The law's last count is for the shuffle's output, and differs from the input's.
 forAllPairs(seed: long, law: (Vector[(int, string)], int, int, Executor) -> unit)
   forAll(seed, (items, p, executor) ->
-    val pairs = items.zipWithIndex.map(((x, index)) -> (x % 7, s"$index;"))
+    val pairs = items.zipWithIndex.map(((x, index)) -> (x rem 7, s"$index;"))
     law(pairs, p, maxPartitions + 1 - p, executor))
 
 // The records of each partition of `dataset`.
@@ -174,10 +176,10 @@ joinLaw()
     val left = parallelize(rows, p)
     val right = parallelize(others, q)
     val both = for (k, v) in rows, (l, w) in others if k == l yield (k, (Some(v), Some(w)))
-    val leftOnly = for (k, v) in rows if !others.exists(
+    val leftOnly = for (k, v) in rows if not others.exists(
       ((l, _)) -> l == k
     ) yield (k, (Some(v), None))
-    val rightOnly = for (l, w) in others if !rows.exists(
+    val rightOnly = for (l, w) in others if not rows.exists(
       ((k, _)) -> k == l
     ) yield (l, (None, Some(w)))
     val inner = left.join(right, q).mapValues(((v, w)) -> (Some(v), Some(w)))

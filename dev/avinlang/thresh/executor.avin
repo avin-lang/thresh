@@ -48,7 +48,7 @@ object Sequential: Executor
 // println(squares.reduce((a, b) -> a + b, executor = Parallel(4))) // 333833500
 // ```
 class Parallel(val workers: int = processors()): Executor
-  require(workers > 0, s"a parallel executor needs at least one worker, not $workers")
+  assert(workers > 0, s"a parallel executor needs at least one worker, not $workers")
 
   override runTasks[R: Sendable](count: int, @sendable task: (int) -> R) -> Vector[R]
     val started = Atomic(0)

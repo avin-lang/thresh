@@ -14,11 +14,11 @@ trait Partitioner[K]: Sendable
 // Divides keys among `partitions` partitions by their hash, for the steps that only need equal keys
 // to meet.
 class HashPartitioner[K](val partitions: int): Partitioner[K]
-  requirePartitions(partitions)
+  assert(partitions > 0, tooFewPartitions(partitions))
 
   // The high half of the hash times [HashSpread], modulo the partition count. The logical shift makes
   // every hash, the most negative included, a number from 0 up.
-  override indexOf(key: K) -> int = int(((key.hash() *% HashSpread) >>> 32) % long(partitions))
+  override indexOf(key: K) -> int = int(((key.hash() *% HashSpread) >>> 32) rem long(partitions))
 
 // An odd multiplier that carries every bit of a hash into the product's high half: 2^64 divided by
 // the golden ratio. Without it, keys that are all multiples of the partition count would share one
@@ -31,12 +31,12 @@ private val HashSpread: long = -0x61c8864680b583eb
 // `bounds` holds the greatest key of each partition but the last, in ascending order. With fewer
 // bounds than that, the partitions after the last bound's successor are empty.
 class RangePartitioner[K: Ord](val partitions: int, bounds: Vector[K]): Partitioner[K]
-  requirePartitions(partitions)
-  require(
+  assert(partitions > 0, tooFewPartitions(partitions))
+  assert(
     bounds.length < partitions,
     s"$partitions partitions have at most ${partitions - 1} bounds, not ${bounds.length}",
   )
-  require(bounds == bounds.sorted, "the bounds of a range partitioner are in ascending order")
+  assert(bounds == bounds.sorted, "the bounds of a range partitioner are in ascending order")
 
   // The number of bounds that order before `key`, found by halving.
   override indexOf(key: K) -> int = bounds.search(key) match
@@ -53,6 +53,6 @@ rangeBounds[K: Ord](sample: Vector[K], partitions: int) -> Vector[K]
   )
   ends.filter(end -> end > 0).map(end -> keys(end - 1)).distinct
 
-// Traps unless a dataset may have `partitions` partitions.
-private requirePartitions(partitions: int) =
-  require(partitions > 0, s"a dataset needs at least one partition, not $partitions")
+// What is said of a dataset asked to have `partitions` partitions when that is none or fewer.
+private tooFewPartitions(partitions: int) -> string =
+  s"a dataset needs at least one partition, not $partitions"

@@ -75,7 +75,7 @@ data Dataset[T: Sendable]
 //
 // The items are copied once, when the dataset is made; each partition then streams its own run.
 parallelize[T: Sendable](items: Iterable[T], partitions: int) -> Dataset[T]
-  requirePartitions(partitions)
+  require partitions > 0, tooFewPartitions(partitions)
   val records = items.toVector
   Source(partitions, index -> run(records, partitions, index).iterator())
 
@@ -123,7 +123,7 @@ impl[T: Sendable] Dataset[T]
 
   // One of each set of equal records, in `partitions` partitions.
   distinct(partitions: int = partitionCount(self)) -> Dataset[T]
-    requirePartitions(partitions)
+    require partitions > 0, tooFewPartitions(partitions)
     Distinct(self, partitions)
 
   // Every record, partition by partition, in order.
@@ -155,7 +155,7 @@ impl[T: Sendable] Dataset[T]
 
   // The first `n` records, in partition order. Each partition is read no further than `n` records.
   take(n: int, using executor: Executor = Sequential) -> Vector[T]
-    require(n >= 0, s"cannot take a negative number of records, $n")
+    require n >= 0, s"cannot take a negative number of records, $n"
     executor.runPartitions(self, part -> part.take(n).toVector).flatten.take(n)
 
   // Calls `f` with every record, for its effect. Within a partition the records come in order; the

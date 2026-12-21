@@ -16,7 +16,7 @@ countEmpty()
 
 @test("count after a filter")
 countFiltered()
-  assertEq(parallelize(1..100, 6).filter(x -> x % 10 == 0).count(), long(10))
+  assertEq(parallelize(1..100, 6).filter(x -> x rem 10 == 0).count(), long(10))
 
 @test("reduce combines every record")
 reduceSums()
