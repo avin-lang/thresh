@@ -1,0 +1,33 @@
+module tests
+
+import avin.testing.{assertCompiles, assertRefused}
+import dev.avinlang.thresh.{Dataset, parallelize}
+
+// A record type with a subtype, to show how datasets of the two relate.
+open class Animal(val name: string)
+
+// An animal that barks.
+class Dog(name: string): Animal(name)
+
+// The two classes, as a snippet declares them for the compiler.
+val animals = "open class Animal(val name: string)\nclass Dog(name: string): Animal(name)\n"
+
+@test("a dataset of dogs widens to a dataset of animals through map")
+widenByMap()
+  val dogs = parallelize([Dog("rex"), Dog("fido")], 2)
+  val wider: Dataset[Animal] = dogs.map[Animal](d -> d)
+  assertEq(wider.map(a -> a.name).collect(), ["rex", "fido"])
+
+@test("a dataset is invariant: a dataset of dogs is not a dataset of animals")
+invariant()
+  val source = animals
+    + "import dev.avinlang.thresh.{Dataset, parallelize}\n\n"
+    + "wide(d: Dataset[Dog]) -> Dataset[Animal] = d\n"
+  assertRefused(source, "Dataset[Dog]", 5)
+
+@test("the widening map compiles where the plain assignment does not")
+widenCompiles()
+  val source = animals
+    + "import dev.avinlang.thresh.{Dataset, parallelize}\n\n"
+    + "wide(d: Dataset[Dog]) -> Dataset[Animal] = d.map[Animal](x -> x)\n"
+  assertCompiles(source)

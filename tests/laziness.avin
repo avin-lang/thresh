@@ -1,0 +1,54 @@
+module tests
+
+import dev.avinlang.thresh.{parallelize, partitionCount}
+
+@test("a transformation alone runs nothing")
+transformationsRunNothing()
+  val calls = Calls(0)
+  val ds = parallelize(1..10, 3)
+    .map(x -> calls.seen(x))
+    .filter(x -> calls.seen(x) > 0)
+    .flatMap(x -> [calls.seen(x)])
+    .mapPartitions(part -> part.map(x -> calls.seen(x)))
+  val both = ds.union(ds.map(x -> calls.seen(x)))
+  assertEq(calls.count, 0)
+  assertEq(partitionCount(both), 6)
+  assertEq(calls.count, 0)
+
+@test("an action runs the plan once per action")
+actionsRunThePlan()
+  val calls = Calls(0)
+  val ds = parallelize(1..10, 3).map(x -> calls.seen(x))
+  _ = ds.count()
+  assertEq(calls.count, 10)
+  _ = ds.collect()
+  assertEq(calls.count, 20)
+
+@test("a filter's predicate sees every record and the steps after it only the survivors")
+filterThenMapCalls()
+  val tested = Calls(0)
+  val mapped = Calls(0)
+  _ = parallelize(1..10, 2).filter(x -> tested.seen(x) % 2 == 0).map(x -> mapped.seen(x)).collect()
+  assertEq(tested.count, 10)
+  assertEq(mapped.count, 5)
+
+@test("a partition is a stream: records pass through every step one at a time")
+recordsStream()
+  val trace = Buffer[string]()
+  _ = parallelize([1, 2], 1)
+    .map(x ->
+      trace.addOne(s"map $x")
+      x)
+    .filter(x ->
+      trace.addOne(s"filter $x")
+      true)
+    .collect()
+  assertEq(trace.toVector, ["map 1", "filter 1", "map 2", "filter 2"])
+
+@test("mapPartitions is called when its partition is opened, not when the step is added")
+mapPartitionsLazy()
+  val calls = Calls(0)
+  val ds = parallelize(1..4, 2).mapPartitions(part -> calls.seen(part))
+  assertEq(calls.count, 0)
+  _ = ds.count()
+  assertEq(calls.count, 2)

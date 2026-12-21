@@ -1,0 +1,119 @@
+module tests
+
+import dev.avinlang.thresh.{Executor, parallelize}
+
+@test("collect of one record")
+collectOne()
+  assertEq(parallelize(["only"], 3).collect(), ["only"])
+
+@test("count counts the records")
+countCounts()
+  assertEq(parallelize(1..1000, 7).count(), long(1000))
+
+@test("count of an empty dataset is zero")
+countEmpty()
+  assertEq(parallelize(Vector.empty[int](), 3).count(), long(0))
+
+@test("count after a filter")
+countFiltered()
+  assertEq(parallelize(1..100, 6).filter(x -> x % 10 == 0).count(), long(10))
+
+@test("reduce combines every record")
+reduceSums()
+  assertEq(parallelize(1..100, 8).reduce((a, b) -> a + b), 5050)
+
+@test("reduce of one record is that record")
+reduceOne()
+  assertEq(parallelize([42], 4).reduce((a, b) -> a + b), 42)
+
+@test("reduce skips empty partitions")
+reduceEmptyPartitions()
+  assertEq(parallelize([3, 9], 6).reduce((a, b) -> if a > b then a else b), 9)
+
+@test("reduce keeps partition order for an associative operation that does not commute")
+reduceOrder()
+  assertEq(parallelize(["a", "b", "c", "d", "e"], 3).reduce((a, b) -> a + b), "abcde")
+
+@test("reduce of an empty dataset traps", should_trap: "reduce of an empty dataset")
+reduceEmpty()
+  _ = parallelize(Vector.empty[int](), 2).reduce((a, b) -> a + b)
+
+@test("reduceOption of an empty dataset is None")
+reduceOptionEmpty()
+  assertEq(parallelize(Vector.empty[int](), 2).reduceOption((a, b) -> a + b), None)
+
+@test("reduceOption of records is Some of their combination")
+reduceOptionSome()
+  assertEq(parallelize([2, 3, 4], 2).reduceOption((a, b) -> a * b), Some(24))
+
+@test("fold with an identity combines every record")
+foldSums()
+  assertEq(parallelize(1..10, 3).fold(0, (a, b) -> a + b), 55)
+
+@test("fold of an empty dataset is its zero")
+foldEmpty()
+  assertEq(parallelize(Vector.empty[string](), 4).fold("", (a, b) -> a + b), "")
+
+@test("fold joins Unicode text in order")
+foldUnicode()
+  assertEq(parallelize(["é", "雪", "😀", "a"], 3).fold("", (a, b) -> a + b), "é雪😀a")
+
+@test("fold applies its zero once per partition and once across them")
+foldZeroPerPartition()
+  assertEq(parallelize([1, 2, 3], 3).fold(10, (a, b) -> a + b), 46)
+
+@test("take answers the first records in order")
+takeFirst()
+  assertEq(parallelize(1..100, 7).take(5), [1, 2, 3, 4, 5])
+
+@test("take across partition boundaries")
+takeAcross()
+  assertEq(parallelize(1..10, 5).take(7), [1, 2, 3, 4, 5, 6, 7])
+
+@test("take more than there are answers them all")
+takeTooMany()
+  assertEq(parallelize([1, 2], 3).take(10), [1, 2])
+
+@test("take zero answers nothing")
+takeZero()
+  assertEq(parallelize([1, 2], 1).take(0), Vector.empty[int]())
+
+@test("take of an empty dataset answers nothing")
+takeEmpty()
+  assertEq(parallelize(Vector.empty[int](), 2).take(3), Vector.empty[int]())
+
+@test("take refuses a negative count", should_trap: "cannot take a negative number of records, -1")
+takeNegative()
+  _ = parallelize([1], 1).take(-1)
+
+@test("take reads no partition past what it needs")
+takeReadsLittle()
+  val calls = Calls(0)
+  _ = parallelize(1..1000, 2).map(x -> calls.seen(x)).take(3)
+  assertEq(calls.count, 6)
+
+@test("foreach visits every record in partition order")
+foreachVisits()
+  val seen = Buffer[string]()
+  parallelize(["x", "y", "z"], 2).foreach(s -> seen.addOne(s))
+  assertEq(seen.toVector, ["x", "y", "z"])
+
+@test("foreach on an empty dataset calls nothing")
+foreachEmpty()
+  val calls = Calls(0)
+  parallelize(Vector.empty[int](), 3).foreach(x -> _ = calls.seen(x))
+  assertEq(calls.count, 0)
+
+@test("an action runs on the executor passed by name")
+executorByName()
+  assertEq(
+    parallelize(1..6, 3).map(x -> x * 10).collect(executor = Backwards),
+    [10, 20, 30, 40, 50, 60],
+  )
+
+@test("an action runs on the executor given in scope")
+executorGiven()
+  given runner: Executor = Backwards
+  val order = Buffer[int]()
+  parallelize(1..4, 4).foreach(x -> order.addOne(x))
+  assertEq(order.toVector, [4, 3, 2, 1])

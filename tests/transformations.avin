@@ -1,0 +1,192 @@
+module tests
+
+import dev.avinlang.thresh.{Dataset, parallelize, partitionCount}
+
+@test("parallelize keeps every item in order")
+parallelizeKeepsOrder()
+  assertEq(parallelize([1, 2, 3, 4, 5], 2).collect(), [1, 2, 3, 4, 5])
+
+@test("parallelize balances partition sizes to within one")
+parallelizeBalances()
+  val sizes = parallelize(1..10, 3).mapPartitions(part -> Iterator.single(part.size)).collect()
+  assertEq(sizes, [3, 3, 4])
+
+@test("parallelize with one partition puts everything in it")
+parallelizeOnePartition()
+  val ds = parallelize(["a", "b", "c"], 1)
+  assertEq(partitionCount(ds), 1)
+  assertEq(ds.mapPartitions(part -> Iterator.single(part.toVector)).collect(), [["a", "b", "c"]])
+
+@test("more partitions than items leaves some partitions empty")
+parallelizeMorePartitionsThanItems()
+  val ds = parallelize([7, 8], 5)
+  assertEq(partitionCount(ds), 5)
+  assertEq(ds.mapPartitions(part -> Iterator.single(part.size)).collect(), [0, 0, 1, 0, 1])
+  assertEq(ds.collect(), [7, 8])
+
+@test("an empty dataset has its partitions and no records")
+parallelizeEmpty()
+  val ds = parallelize(Vector.empty[int](), 4)
+  assertEq(partitionCount(ds), 4)
+  assertEq(ds.collect(), Vector.empty[int]())
+
+@test(
+    "parallelize refuses zero partitions",
+    should_trap: "a dataset needs at least one partition, not 0",
+)
+parallelizeZeroPartitions()
+  _ = parallelize([1], 0)
+
+@test(
+    "parallelize refuses a negative partition count",
+    should_trap: "at least one partition, not -3",
+)
+parallelizeNegativePartitions()
+  _ = parallelize([1], -3)
+
+@test("parallelize copies its items when it is called")
+parallelizeCopies()
+  val items = Buffer[int](1, 2)
+  val ds = parallelize(items, 2)
+  items.addOne(3)
+  assertEq(ds.collect(), [1, 2])
+
+@test("map replaces each record")
+mapReplaces()
+  assertEq(parallelize([1, 2, 3], 2).map(x -> x * x).collect(), [1, 4, 9])
+
+@test("map can change the record type")
+mapChangesType()
+  assertEq(parallelize([1, 22, 333], 3).map(x -> s"<$x>").collect(), ["<1>", "<22>", "<333>"])
+
+@test("map keeps the partition count")
+mapKeepsPartitions()
+  assertEq(partitionCount(parallelize(1..9, 4).map(x -> x + 1)), 4)
+
+@test("filter keeps the records that pass")
+filterKeeps()
+  assertEq(parallelize(1..10, 3).filter(x -> x % 3 == 0).collect(), [3, 6, 9])
+
+@test("filter that passes nothing leaves an empty dataset with its partitions")
+filterNothing()
+  val ds = parallelize(1..10, 3).filter(_ -> false)
+  assertEq(ds.collect(), Vector.empty[int]())
+  assertEq(partitionCount(ds), 3)
+
+@test("filter that passes everything changes nothing")
+filterEverything()
+  assertEq(parallelize(1..5, 2).filter(_ -> true).collect(), [1, 2, 3, 4, 5])
+
+@test("flatMap replaces each record with any number of records")
+flatMapExpands()
+  val ds = parallelize([0, 1, 2, 3], 2).flatMap(n -> Vector.fill(n, n))
+  assertEq(ds.collect(), [1, 2, 2, 3, 3, 3])
+
+@test("flatMap splits Unicode text into words")
+flatMapUnicodeWords()
+  val lines = ["café au lait", "雪 is snow", "😀 naïve"]
+  val words = parallelize(lines, 2).flatMap(line -> line.split(" "))
+  assertEq(words.collect(), ["café", "au", "lait", "雪", "is", "snow", "😀", "naïve"])
+  assertEq(words.map(w -> w.charCount).collect(), [4, 2, 4, 1, 2, 4, 1, 5])
+
+@test("flatMap to nothing empties the dataset")
+flatMapToNothing()
+  assertEq(
+    parallelize(1..4, 2).flatMap(_ -> Vector.empty[string]()).collect(),
+    Vector.empty[string](),
+  )
+
+@test("mapPartitions sees each partition whole")
+mapPartitionsWhole()
+  val sums = parallelize(1..6, 3).mapPartitions(part -> Iterator.single(part.sum)).collect()
+  assertEq(sums, [3, 7, 11])
+
+@test("mapPartitions can carry state across records")
+mapPartitionsRunningTotal()
+  val totals = parallelize([1, 2, 3, 4], 2).mapPartitions(part ->
+    var total = 0
+    part.map(x ->
+      total += x
+      total))
+  assertEq(totals.collect(), [1, 3, 3, 7])
+
+@test("mapPartitions is called on empty partitions too")
+mapPartitionsEmpty()
+  assertEq(
+    parallelize(Vector.empty[int](), 3).mapPartitions(
+      part -> Iterator.single(part.isEmpty)
+    ).collect(),
+    [true, true, true],
+  )
+
+@test("union puts the second dataset's partitions after the first's")
+unionAppends()
+  val ds = parallelize([1, 2, 3], 2).union(parallelize([4, 5], 3))
+  assertEq(partitionCount(ds), 5)
+  assertEq(ds.collect(), [1, 2, 3, 4, 5])
+  assertEq(ds.mapPartitions(part -> Iterator.single(part.size)).collect(), [1, 2, 0, 1, 1])
+
+@test("union with an empty dataset changes no records")
+unionEmpty()
+  val empty = parallelize(Vector.empty[string](), 1)
+  val ds = parallelize(["x"], 1)
+  assertEq(ds.union(empty).collect(), ["x"])
+  assertEq(empty.union(ds).collect(), ["x"])
+
+@test("a dataset unions with itself")
+unionSelf()
+  val ds = parallelize([1, 2], 2)
+  assertEq(ds.union(ds).collect(), [1, 2, 1, 2])
+
+@test("unions nest on either side")
+unionNested()
+  val a = parallelize([1], 1)
+  val b = parallelize([2], 1)
+  val c = parallelize([3], 1)
+  assertEq(a.union(b).union(c).collect(), [1, 2, 3])
+  assertEq(a.union(b.union(c)).collect(), [1, 2, 3])
+
+@test("steps chain in the order written")
+chain()
+  val ds = parallelize(1..10, 4).map(x -> x * 2).filter(x -> x > 5).flatMap(
+    x -> [x, -x]
+  ).map(x -> x + 1)
+  assertEq(ds.collect(), [7, -5, 9, -7, 11, -9, 13, -11, 15, -13, 17, -15, 19, -17, 21, -19])
+
+@test("datasets of nested tuples")
+nestedTuples()
+  val ds = parallelize([("a", (1, true)), ("b", (2, false)), ("c", (3, true))], 2)
+  val kept = ds.filter(((_, (_, keep))) -> keep).map(((name, (n, _))) -> (n, name))
+  assertEq(kept.collect(), [(1, "a"), (3, "c")])
+
+@test("a dataset of datasets runs each inner one when asked")
+datasetOfDatasets()
+  val inner = [parallelize([1, 2], 2), parallelize([3], 1)]
+  val outer = parallelize(inner, 2)
+  assertEq(outer.map(d -> d.count()).collect(), [long(2), long(1)])
+  assertEq(outer.flatMap(d -> d.collect()).collect(), [1, 2, 3])
+
+@test("a plan is a value: one dataset can feed two others")
+sharedInput()
+  val base = parallelize(1..5, 2)
+  val evens = base.filter(x -> x % 2 == 0)
+  val odds = base.filter(x -> x % 2 == 1)
+  assertEq(evens.collect(), [2, 4])
+  assertEq(odds.collect(), [1, 3, 5])
+
+@test("the plan is its steps, taken apart by match")
+planShape()
+  val plan = parallelize([1], 1).map(x -> x + 1).filter(x -> x > 0)
+  val shape = plan match
+    Dataset.Filtered(
+      Dataset.Mapped(Dataset.Source(1, _), _),
+      _,
+    ) -> "filter over map over one source partition"
+    _ -> "something else"
+  assertEq(shape, "filter over map over one source partition")
+
+@test("the example in Dataset's documentation")
+documentationExample()
+  val words = parallelize(["to", "be", "or", "not", "to", "be"], 2)
+  val lengths = words.map(w -> w.charCount).filter(n -> n > 2)
+  assertEq(lengths.collect(), [3])

@@ -1,0 +1,15 @@
+module dev.avinlang.thresh
+
+// Runs the partitions of a dataset.
+//
+// An executor decides when and where each partition runs, never what it computes: that is
+// [openPartition]'s. Every executor gives the answer [Sequential] gives.
+trait Executor
+  // `task` applied to each partition of `dataset`, the results in partition order.
+  runPartitions[T, R](dataset: Dataset[T], task: (Iterator[T]) -> R) -> Vector[R]
+
+// The executor that runs one partition after another on the calling thread. It defines what a plan
+// means, and is the one an action uses when no other is given.
+object Sequential: Executor
+  override runPartitions[T, R](dataset: Dataset[T], task: (Iterator[T]) -> R) -> Vector[R] =
+    Vector.tabulate(partitionCount(dataset), index -> task(openPartition(dataset, index)))

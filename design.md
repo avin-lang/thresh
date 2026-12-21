@@ -74,6 +74,45 @@ The book takes stages 1–3 and the REPL from stage 4.
    elision), with tests that the rewritten plan gives the same result.
 8. Then whatever the benchmark shows is slow.
 
+## The plan and its executors
+
+`Dataset[T]` (`dev/avinlang/thresh/dataset.avin`) is a `data` type whose variants are the steps:
+`Source(partitions, open)`, `Mapped`, `Filtered`, `FlatMapped`, `PartitionsMapped`, `Union`. A step
+that changes the record type (`Mapped[A](input: Dataset[A], f: (A) -> T)`) holds its input's type
+as a hidden variant parameter, so a plan of any length is one well-typed value and a `match` arm
+over it never needs a cast.
+
+- **A partition is a stream.** `openPartition(dataset, i)` answers an `Iterator[T]` built from the
+  source's own `open(i)` through each step, reading the source only as far as it is read. Nothing
+  holds a partition in memory unless a step or an action asks for it (`collect`, `take`). A file
+  source (work order 2) is a `Source` whose `open(i)` reads byte range `i`; nothing else changes.
+- **Meaning and scheduling are apart.** `partitionCount` and `openPartition` define what every
+  partition holds. An `Executor` only decides when and where each partition runs:
+  `runPartitions(dataset, task)` applies `task` to every partition's stream and answers the results
+  in partition order. `Sequential` runs them one after another and is the reference. Every action
+  is a per-partition task plus a combination of the results in partition order, so the parallel
+  executor (work order 4) has nothing to change in the actions.
+- **The executor is a contextual parameter** of every action, defaulting to `Sequential`: a program
+  picks another with `given executor: Executor = …`, or passes one by name for one action.
+- **A shuffle (work order 3) is where this stops being enough**: its output partition `j` depends on
+  every input partition. It will be a step whose `openPartition` reads a stage's materialized (later
+  spilled) output, and the executor will run the stage before it; the narrow steps stay as they are.
+
+### `Dataset[T]` is invariant (decided 2026-12-21)
+
+A `Dataset[Dog]` is not a `Dataset[Animal]`; `dogs.map[Animal](d -> d)` widens one, at the cost of
+one step the optimizer can fuse away. Covariance was weighed and refused:
+
+- A refined variant fixes only invariant parameters. The shuffle's steps fix the record type
+  (`ReducedByKey[K, V](input: Dataset[(K, V)], f: (V, V) -> V) -> Dataset[(K, V)]`, and a sort's
+  `K: Ord` gained in the arm), so a covariant `Dataset` would lose exactly the typing the plan's
+  later steps need.
+- `Filtered(input: Dataset[T], keep: (T) -> bool)` takes `T` in, which `+T` forbids; the variant
+  form that would allow it, `Filtered[A: T](…)`, bounding a variant parameter by the type's own
+  parameter, is refused by avin (reported to the avin session).
+- Records in a dataset are mostly tuples and small value types, where variance does not apply at
+  all, so the widening `map` is rare.
+
 ## Laws every executor keeps
 
 Stated as contracts and tested as properties across executors:
@@ -84,10 +123,14 @@ Stated as contracts and tested as properties across executors:
   before.
 - Every record with a given key lands in exactly one partition, the one the partitioner names.
 - `reduceByKey(f)` equals `groupByKey().mapValues(_.reduce(f))` for an associative `f`.
+- `reduce(f)` for an associative `f`, and `fold(zero, f)` for a `zero` that is an identity of `f`,
+  do not depend on the number of partitions; `foreach` visits each record once, in order within a
+  partition, with the order of partitions the executor's.
+
+The laws are checked by `tests/laws.avin` on generated inputs at every partition count from 1 to
+12, under `Sequential` and under a test executor that runs the partitions backwards.
 
 ## Open questions
 
 - Partitions of records held in memory only at first, or spilling to disk from stage 2?
-- `Dataset[T]` covariant (`Dataset[+T]`)? Likely yes: a `Dataset[Dog]` should serve where a
-  `Dataset[Animal]` is wanted.
 - The row API: tuples and user records only, or also a schema'd row (SIFT schemas)?

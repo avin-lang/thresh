@@ -1,0 +1,118 @@
+// A lazy, partitioned collection of records and the steps that build and run one.
+module dev.avinlang.thresh
+
+// A lazy plan of records split into partitions.
+//
+// Each variant is one step of the plan. A transformation such as [Dataset.map] adds a step and runs
+// nothing; an action such as [Dataset.collect] hands the plan to an [Executor], which opens each
+// partition as a stream and reads it.
+//
+// ```
+// val words = parallelize(["to", "be", "or", "not", "to", "be"], 2)
+// val lengths = words.map(w -> w.charCount).filter(n -> n > 2)
+// println(lengths.collect()) // [3]
+// ```
+data Dataset[T]
+  // Records read straight from a source: `partitions` of them, partition `i` streamed by `open(i)`.
+  Source(partitions: int, open: (int) -> Iterator[T])
+  // Each record of `input` replaced by `f` of it.
+  Mapped[A](input: Dataset[A], f: (A) -> T)
+  // The records of `input` for which `keep` holds.
+  Filtered(input: Dataset[T], keep: (T) -> bool)
+  // Each record of `input` replaced by the records `f` makes of it.
+  FlatMapped[A](input: Dataset[A], f: (A) -> Iterable[T])
+  // Each partition of `input` replaced by what `f` makes of the whole partition.
+  PartitionsMapped[A](input: Dataset[A], f: (Iterator[A]) -> Iterator[T])
+  // The partitions of `first` followed by the partitions of `second`.
+  Union(first: Dataset[T], second: Dataset[T])
+
+// A dataset of `items`, split into `partitions` runs of consecutive items whose sizes differ by at
+// most one.
+//
+// The items are copied once, when the dataset is made; each partition then streams its own run.
+parallelize[T](items: Iterable[T], partitions: int) -> Dataset[T]
+  require(partitions > 0, s"a dataset needs at least one partition, not $partitions")
+  val records = items.toVector
+  Source(partitions, index -> run(records, partitions, index).iterator())
+
+// The `index`th of `runs` consecutive runs of `records`, whose lengths differ by at most one.
+private run[T](records: Vector[T], runs: int, index: int) -> Vector[T]
+  val start = long(records.length) * long(index) / long(runs)
+  val end = long(records.length) * long(index + 1) / long(runs)
+  records.slice(int(start), int(end))
+
+// How many partitions `dataset` has. A step that works record by record keeps its input's
+// partitions; a union has both inputs'.
+partitionCount[T](dataset: Dataset[T]) -> int
+partitionCount(Source(partitions, _)) = partitions
+partitionCount(Mapped(input, _)) = partitionCount(input)
+partitionCount(Filtered(input, _)) = partitionCount(input)
+partitionCount(FlatMapped(input, _)) = partitionCount(input)
+partitionCount(PartitionsMapped(input, _)) = partitionCount(input)
+partitionCount(Union(first, second)) = partitionCount(first) + partitionCount(second)
+
+// The records of partition `index` of `dataset`, as a stream that reads its source only as far as
+// it is read. This is the meaning of every step; an executor decides only when each partition runs.
+openPartition[T](dataset: Dataset[T], index: int) -> Iterator[T]
+openPartition(Source(_, open), index) = open(index)
+openPartition(Mapped(input, f), index) = openPartition(input, index).map(f)
+openPartition(Filtered(input, keep), index) = openPartition(input, index).filter(keep)
+openPartition(FlatMapped(input, f), index) = openPartition(input, index).flatMap(f)
+openPartition(PartitionsMapped(input, f), index) = f(openPartition(input, index))
+openPartition(Union(first, second), index) =
+  val split = partitionCount(first)
+  if index < split then openPartition(first, index) else openPartition(second, index - split)
+
+impl[T] Dataset[T]
+  // Each record replaced by `f` of it.
+  map[U](f: (T) -> U) -> Dataset[U] = Mapped(self, f)
+
+  // The records for which `keep` holds.
+  filter(keep: (T) -> bool) -> Dataset[T] = Filtered(self, keep)
+
+  // Each record replaced by the records `f` makes of it, in order.
+  flatMap[U](f: (T) -> Iterable[U]) -> Dataset[U] = FlatMapped(self, f)
+
+  // Each partition replaced by what `f` makes of it. `f` is handed the partition as a stream, so it
+  // can carry state across records (a running total, a parser) without holding the partition.
+  mapPartitions[U](f: (Iterator[T]) -> Iterator[U]) -> Dataset[U] = PartitionsMapped(self, f)
+
+  // This dataset's partitions followed by `other`'s.
+  union(other: Dataset[T]) -> Dataset[T] = Union(self, other)
+
+  // Every record, partition by partition, in order.
+  collect(using executor: Executor = Sequential) -> Vector[T] =
+    executor.runPartitions(self, part -> part.toVector).flatten
+
+  // How many records there are.
+  count(using executor: Executor = Sequential) -> long =
+    executor.runPartitions(self, countRecords).sum
+
+  // The records combined by `f`, or `None` for an empty dataset. `f` must be associative, since each
+  // partition is combined on its own and the partial results then combined in partition order.
+  reduceOption(f: (T, T) -> T, using executor: Executor = Sequential) -> Option[T] =
+    executor.runPartitions(self, part -> part.reduceOption(f)).flatten.reduceOption(f)
+
+  // The records combined by `f`, which must be associative; a trap for an empty dataset.
+  reduce(f: (T, T) -> T, using executor: Executor = Sequential) -> T = reduceOption(f) match
+    Some(total) -> total
+    None -> fail("reduce of an empty dataset")
+
+  // The records combined by `f`, starting from `zero` in each partition and again across the
+  // partitions' results. `zero` must be an identity of `f` (`0` for `+`, `""` for concatenation),
+  // or the answer depends on how many partitions there are.
+  fold(zero: T, f: (T, T) -> T, using executor: Executor = Sequential) -> T =
+    executor.runPartitions(self, part -> part.foldLeft(zero, f)).foldLeft(zero, f)
+
+  // The first `n` records, in partition order. Each partition is read no further than `n` records.
+  take(n: int, using executor: Executor = Sequential) -> Vector[T]
+    require(n >= 0, s"cannot take a negative number of records, $n")
+    executor.runPartitions(self, part -> part.take(n).toVector).flatten.take(n)
+
+  // Calls `f` with every record, for its effect. Within a partition the records come in order; the
+  // order the partitions run in is the executor's.
+  foreach(f: (T) -> unit, using executor: Executor = Sequential)
+    _ = executor.runPartitions(self, part -> part.foreach(f))
+
+// The number of records left in `records`, reading them all.
+private countRecords[T](records: Iterator[T]) -> long = records.foldLeft(long(0), (n, _) -> n + 1)

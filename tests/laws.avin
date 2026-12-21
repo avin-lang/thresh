@@ -1,0 +1,90 @@
+module tests
+
+import dev.avinlang.thresh.{Dataset, Executor, parallelize}
+
+// The largest partition count each law is checked at; every count from 1 up is tried.
+val maxPartitions = 12
+
+// How many generated inputs each law is checked on.
+val cases = 40
+
+// Checks `law` on generated inputs of up to 30 integers, at every partition count from 1 to
+// `maxPartitions` and under every executor.
+forAll(seed: long, law: (Vector[int], int, Executor) -> unit)
+  val g = Samples(seed)
+  for _ in 0..<cases
+    val items = g.ints(30)
+    for partitions in 1..maxPartitions
+      for executor in executors
+        law(items, partitions, executor)
+
+@test("law: collect answers the records the same steps make of a vector")
+collectLaw()
+  forAll(11, (items, p, executor) ->
+    val ds = parallelize(items, p).map(x -> x * 3).filter(x -> x % 2 == 0).flatMap(x -> [x, x + 1])
+    assertEq(ds.collect(executor = executor), items.map(x -> x * 3).filter(x -> x % 2 == 0).flatMap(x -> [x, x + 1])))
+
+@test("law: count does not depend on partitions or executor")
+countLaw()
+  forAll(23, (items, p, executor) ->
+    assertEq(parallelize(items, p).filter(x -> x > 0).count(executor = executor), long(items.count(x -> x > 0))))
+
+@test("law: reduce with an associative operation does not depend on partitions or executor")
+reduceLaw()
+  forAll(37, (items, p, executor) ->
+    val ds = parallelize(items, p)
+    assertEq(
+      ds.reduceOption((a, b) -> a + b, executor = executor),
+      items.reduceOption((a, b) -> a + b),
+    )
+    val strings = ds.map(x -> s"$x;")
+    assertEq(strings.reduceOption((a, b) -> a + b, executor = executor), items.map(x -> s"$x;").reduceOption((a, b) -> a + b)))
+
+@test("law: fold with an identity does not depend on partitions or executor")
+foldLaw()
+  forAll(41, (items, p, executor) ->
+    assertEq(parallelize(items, p).fold(0, (a, b) -> a + b, executor = executor), items.sum)
+    assertEq(parallelize(items, p).map(x -> s"$x").fold("", (a, b) -> a + b, executor = executor), items.mkString("")))
+
+@test("law: take answers a prefix of collect")
+takeLaw()
+  forAll(53, (items, p, executor) ->
+    val ds = parallelize(items, p).map(x -> x - 1)
+    for n in [0, 1, 5, 29, 31]
+      assertEq(ds.take(n, executor = executor), items.map(x -> x - 1).take(n)))
+
+@test("law: foreach visits each record collect answers once, in any order of partitions")
+foreachLaw()
+  forAll(67, (items, p, executor) ->
+    val seen = Buffer[int]()
+    parallelize(items, p).filter(x -> x != 0).foreach(x -> seen.addOne(x), executor = executor)
+    assertEq(seen.toVector.sorted, items.filter(x -> x != 0).sorted))
+
+@test("law: union collects as the concatenation, whatever each side's partitions")
+unionLaw()
+  forAll(79, (items, p, executor) ->
+    val left = items.take(items.length / 2)
+    val right = items.drop(items.length / 2)
+    val ds = parallelize(left, p).union(parallelize(right, maxPartitions + 1 - p))
+    assertEq(ds.collect(executor = executor), items)
+    assertEq(ds.count(executor = executor), long(items.length)))
+
+@test("law: mapPartitions sees every record exactly once across the partitions")
+mapPartitionsLaw()
+  forAll(83, (items, p, executor) ->
+    val parts = parallelize(items, p).mapPartitions(
+      part -> Iterator.single(part.toVector)
+    ).collect(executor = executor)
+    assertEq(parts.length, p)
+    assertEq(parts.flatten, items)
+    val sizes = parts.map(part -> part.length)
+    assert(sizes.max - sizes.min <= 1))
+
+@test("law: map then map is the map of the composition")
+mapFusionLaw()
+  forAll(97, (items, p, executor) ->
+    val f = (x: int) -> x * 7
+    val g = (x: int) -> x - 2
+    val twice = parallelize(items, p).map(f).map(g)
+    val once = parallelize(items, p).map(x -> g(f(x)))
+    assertEq(twice.collect(executor = executor), once.collect(executor = executor)))
