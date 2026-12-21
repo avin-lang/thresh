@@ -1,6 +1,8 @@
 module tests
 
-import dev.avinlang.thresh.{Dataset, Executor, parallelize}
+import dev.avinlang.thresh.{
+  Dataset, Executor, HashPartitioner, parallelize, partitionCount,
+}
 
 // The largest partition count each law is checked at; every count from 1 up is tried.
 val maxPartitions = 12
@@ -88,3 +90,115 @@ mapFusionLaw()
     val twice = parallelize(items, p).map(f).map(g)
     val once = parallelize(items, p).map(x -> g(f(x)))
     assertEq(twice.collect(executor = executor), once.collect(executor = executor)))
+
+// Checks `law` as [forAll] does, on key-value records under up to thirteen keys, each value telling
+// where its record was. The law's last count is for the shuffle's output, and differs from the input's.
+forAllPairs(seed: long, law: (Vector[(int, string)], int, int, Executor) -> unit)
+  forAll(seed, (items, p, executor) ->
+    val pairs = items.zipWithIndex.map(((x, index)) -> (x % 7, s"$index;"))
+    law(pairs, p, maxPartitions + 1 - p, executor))
+
+// The records of each partition of `dataset`.
+partitionsOf[T](dataset: Dataset[T], executor: Executor) -> Vector[Vector[T]] =
+  dataset.mapPartitions(part -> Iterator.single(part.toVector)).collect(executor = executor)
+
+@test("law: a shuffle loses and duplicates no record")
+conservationLaw()
+  forAllPairs(101, (pairs, p, q, executor) ->
+    val ds = parallelize(pairs, p)
+    val regrouped = ds.groupByKey(q).flatMap(((key, values)) -> values.map(v -> (key, v)))
+    assertEq(regrouped.collect(executor = executor).sorted, pairs.sorted)
+    assertEq(ds.sortByKey(q).collect(executor = executor).sorted, pairs.sorted))
+
+@test("law: every key lands in the one partition its partitioner names")
+placementLaw()
+  forAllPairs(103, (pairs, p, q, executor) ->
+    val ds = parallelize(pairs, p)
+    val partitioner = HashPartitioner[int](q)
+    val shuffled = [
+      ds.reduceByKey((a, b) -> a + b, q),
+      ds.groupByKey(q).mapValues(values -> values.mkString("")),
+      ds.cogroup(ds, q).mapValues(((left, _)) -> left.mkString("")),
+    ]
+    for result in shuffled
+      val parts = partitionsOf(result, executor)
+      assertEq(parts.length, q)
+      for (part, index) in parts.zipWithIndex, (key, _) in part
+        assertEq(partitioner.indexOf(key), index)
+      assertEq(parts.flatten.map(((key, _)) -> key).sorted, pairs.map(((key, _)) -> key).distinct.sorted))
+
+@test("law: reduceByKey is groupByKey and a reduce of each group, in the records' order")
+reduceByKeyLaw()
+  forAllPairs(107, (pairs, p, q, executor) ->
+    val ds = parallelize(pairs, p)
+    val reduced = ds.reduceByKey((a, b) -> a + b, q).collect(executor = executor)
+    val grouped = ds.groupByKey(q).mapValues(values -> values.reduce((a, b) -> a + b))
+    assertEq(reduced.sorted, grouped.collect(executor = executor).sorted)
+    val model = pairs.groupMapReduce(((key, _)) -> key, ((_, v)) -> v, (a, b) -> a + b)
+    assertEq(reduced.sorted, model.toVector.sorted))
+
+@test("law: aggregateByKey does not depend on partitions or executor")
+aggregateByKeyLaw()
+  forAllPairs(109, (pairs, p, q, executor) ->
+    val totals = parallelize(pairs, p).aggregateByKey(
+      (0, ""),
+      ((n, text), v) -> (n + 1, text + v),
+      ((n, left), (m, right)) -> (n + m, left + right),
+      q,
+    )
+    val model = pairs.groupMap(((key, _)) -> key, ((_, v)) -> v).toVector.map(
+      ((key, values)) -> (key, (values.length, values.mkString("")))
+    )
+    assertEq(totals.collect(executor = executor).sorted, model.sorted))
+
+@test("law: distinct keeps one of each record")
+distinctLaw()
+  forAll(113, (items, p, executor) ->
+    val kept = parallelize(items, p).distinct(maxPartitions + 1 - p)
+    assertEq(kept.collect(executor = executor).sorted, items.distinct.sorted))
+
+@test("law: sortByKey collects as a stable sort by key, equal keys in one partition")
+sortByKeyLaw()
+  forAllPairs(127, (pairs, p, q, executor) ->
+    val parts = partitionsOf(parallelize(pairs, p).sortByKey(q), executor)
+    assertEq(parts.length, q)
+    assertEq(parts.flatten, pairs.sortBy(((key, _)) -> key))
+    val keys = parts.map(part -> part.map(((key, _)) -> key).distinct)
+    assertEq(keys.flatten, keys.flatten.distinct))
+
+@test("law: each join answers the pairs its definition names")
+joinLaw()
+  forAllPairs(131, (pairs, p, q, executor) ->
+    val rows = pairs.filter(((key, _)) -> key < 4)
+    val others = pairs.filter(((key, _)) -> key > -4).map(((key, v)) -> (key, v.charCount))
+    val left = parallelize(rows, p)
+    val right = parallelize(others, q)
+    val both = for (k, v) in rows, (l, w) in others if k == l yield (k, (Some(v), Some(w)))
+    val leftOnly = for (k, v) in rows if !others.exists(
+      ((l, _)) -> l == k
+    ) yield (k, (Some(v), None))
+    val rightOnly = for (l, w) in others if !rows.exists(
+      ((k, _)) -> k == l
+    ) yield (l, (None, Some(w)))
+    val inner = left.join(right, q).mapValues(((v, w)) -> (Some(v), Some(w)))
+    val lefts = left.leftJoin(right, q).mapValues(((v, w)) -> (Some(v), w))
+    val rights = left.rightJoin(right, q).mapValues(((v, w)) -> (v, Some(w)))
+    assertSame(inner, both, executor)
+    assertSame(lefts, both ++ leftOnly, executor)
+    assertSame(rights, both ++ rightOnly, executor)
+    assertSame(left.fullJoin(right, q), both ++ leftOnly ++ rightOnly, executor))
+
+// A record of a full join, which every join's records can be written as.
+type Joined = (int, (Option[string], Option[int]))
+
+// Checks that `joined` holds the records `expected` does, in any order.
+assertSame(joined: Dataset[Joined], expected: Vector[Joined], executor: Executor) =
+  assertEq(joined.collect(executor = executor).sorted, expected.sorted)
+
+@test("law: mapValues is map over the value, and keeps every record's partition")
+mapValuesLaw()
+  forAllPairs(137, (pairs, p, _, executor) ->
+    val ds = parallelize(pairs, p)
+    val mapped = ds.mapValues(v -> v.charCount)
+    assertEq(partitionCount(mapped), p)
+    assertEq(partitionsOf(mapped, executor), partitionsOf(ds.map(((k, v)) -> (k, v.charCount)), executor)))

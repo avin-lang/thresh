@@ -77,27 +77,69 @@ The book takes stages 1–3 and the REPL from stage 4.
 ## The plan and its executors
 
 `Dataset[T]` (`dev/avinlang/thresh/dataset.avin`) is a `data` type whose variants are the steps:
-`Source(partitions, open)`, `Mapped`, `Filtered`, `FlatMapped`, `PartitionsMapped`, `Union`. A step
+the narrow `Source(partitions, open)`, `Mapped`, `Filtered`, `FlatMapped`, `PartitionsMapped`,
+`ValuesMapped`, `Union`, and the shuffles `ReducedByKey`, `AggregatedByKey`, `GroupedByKey`,
+`Cogrouped`, `SortedByKey`, `Distinct`. A step
 that changes the record type (`Mapped[A](input: Dataset[A], f: (A) -> T)`) holds its input's type
 as a hidden variant parameter, so a plan of any length is one well-typed value and a `match` arm
 over it never needs a cast.
 
-- **A partition is a stream.** `openPartition(dataset, i)` answers an `Iterator[T]` built from the
-  source's own `open(i)` through each step, reading the source only as far as it is read. Nothing
+- **A partition is a stream.** A `Stage[T]` (`stage.avin`) is a partition count and an `open(i)`
+  answering an `Iterator[T]`, built from the source's own `open(i)` through each step and reading the
+  source only as far as it is read. Nothing
   holds a partition in memory unless a step or an action asks for it (`collect`, `take`). A file
   source is a `Source` whose `open(i)` reads byte range `i`; nothing else changes.
-- **Meaning and scheduling are apart.** `partitionCount` and `openPartition` define what every
-  partition holds. An `Executor` only decides when and where each partition runs:
-  its one abstract method, `runTasks(count, task)`, runs `task(0)` to `task(count - 1)` and answers the
-  results in that order; `runPartitions(dataset, task)`, written on it, applies `task` to every
-  partition's stream. A task that needs its partition's number (`saveAsTextFile`) uses `runTasks`. `Sequential` runs them one after another and is the reference. Every action
-  is a per-partition task plus a combination of the results in partition order, so the parallel
-  executor (work order 4) has nothing to change in the actions.
+- **Meaning and scheduling are apart.** `finalStage(dataset)` defines what every partition holds, one
+  clause for each step. An `Executor` only decides when and where each task runs: its one abstract
+  method, `runTasks(count, task)`, runs `task(0)` to `task(count - 1)` and answers the results in that
+  order. `runNumbered(dataset, task)` and `runPartitions(dataset, task)`, written on it, apply `task`
+  to every partition's stream, with or without its number (`saveAsTextFile` names its files by it).
+  `Sequential` runs tasks one after another and is the reference. Every action is a per-partition task
+  plus a combination of the results in partition order, so the parallel executor (work order 4) has
+  nothing to change in the actions.
 - **The executor is a contextual parameter** of every action, defaulting to `Sequential`: a program
   picks another with `given executor: Executor = …`, or passes one by name for one action.
-- **A shuffle (work order 3) is where this stops being enough**: its output partition `j` depends on
-  every input partition. It will be a step whose `openPartition` reads a stage's materialized (later
-  spilled) output, and the executor will run the stage before it; the narrow steps stay as they are.
+
+### The shuffle (decided 2026-12-21)
+
+The steps are in `keyed.avin`, the partitioners in `partitioner.avin`, the shuffle in `shuffle.avin`.
+
+- **A plan is cut into stages while an action starts.** `finalStage` walks the plan; at a shuffle it
+  runs the input's stage as map tasks (`runTasks`, the task's index being the partition number) and
+  answers a new stage whose `open(j)` reads output partition `j`. So each shuffle runs once per
+  action, however many partitions read it, and the actions see only the last stage. The output is a
+  value handed from one stage to the next: nothing is written into the plan, nothing is filled in on
+  first use, and tasks share only what an earlier stage finished.
+- **A step a plan holds twice runs twice.** `counts.join(counts)` runs the shuffle of `counts` once
+  for each side. Running it once is what `cache` is for.
+- **Tasks write blocks, one for each output partition, behind `ShuffleOutput`**, whose one abstract
+  method is `blocks(j)`: output partition `j`'s blocks as streams, in the order of the map tasks.
+  The implementation holds them in memory; spilling replaces it and changes no step.
+- **Values keep their order.** Blocks are read in map order, so a key's values are combined and
+  gathered in the order the records had, and `f` has to be associative only, not commutative. Keys
+  come out in the order they are first met. That makes a result the same for every executor, not only
+  the same as a multiset.
+- **Combining before the shuffle.** `reduceByKey` and `aggregateByKey` total each key inside its map
+  task, and `distinct` drops its repeats there, so one record per key and map partition crosses.
+  `groupByKey` sends every value. `aggregateByKey` takes its `zero` by name, evaluated for each key of
+  each map partition, so a total may be a mutable collection that no two tasks share.
+- **The hash partitioner spreads the hash first.** An integer hashes to itself, so keys that are all
+  multiples of the partition count would share one partition; the hash is multiplied by an odd constant
+  and the product's high half, which is never negative, is taken modulo the count.
+- **`sortByKey` samples when the action runs, from its own map output.** The map tasks sort their
+  partitions; keys taken from the sorted runs at an even step give the bounds; a second stage divides
+  the runs by range; each output partition merges its blocks. The input is read once, making the plan
+  runs nothing, and the partitions come out nearly even. A sort is therefore three stages of tasks.
+  The runs are sorted in memory.
+- **The sort is stable**, and equal keys share a partition: a range partitioner's bound is the
+  greatest key of its partition. Where there are fewer distinct keys than partitions, the last
+  partitions are empty; the count is still the one asked for.
+- **Joins are `cogroup` and a narrow step**, so there is one two-sided shuffle for the optimizer to
+  know. A key's values are held in memory on both sides, and its pairs are made as they are read.
+- **The partition count is an ordinary parameter with a default**: the input's count, or for two inputs
+  the larger. The steps hold the count, not a partitioner: every one but the sort divides by hash, so
+  the count is all that two steps must share to need no shuffle between them. `mapValues` is a step of
+  its own because it keeps every record's partition, which `map` may not.
 
 ### Files (decided 2026-12-21)
 
@@ -161,9 +203,9 @@ Stated as contracts and tested as properties across executors:
   partition, with the order of partitions the executor's.
 
 The laws are checked by `tests/laws.avin` on generated inputs at every partition count from 1 to
-12, under `Sequential` and under a test executor that runs the partitions backwards.
+12, under `Sequential` and under a test executor that runs the partitions backwards. The shuffle's
+laws take a second partition count for its output.
 
 ## Open questions
 
-- Partitions of records held in memory only at first, or spilling to disk from stage 2?
 - The row API: tuples and user records only, or also a schema'd row (SIFT schemas)?

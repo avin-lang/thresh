@@ -6,8 +6,8 @@ import avin.io.{AlreadyExists, IoError, IsADirectory, NotFound, PermissionDenied
 import avin.process.{pid, residentBytes}
 
 import dev.avinlang.thresh.{
-  Dataset, DefaultSplitBytes, Mapped, Source, defaultPartitions, openPartition, parallelize,
-  partitionCount, textFile, textFiles,
+  Dataset, DefaultSplitBytes, Mapped, Sequential, Source, defaultPartitions, finalStage,
+  parallelize, partitionCount, textFile, textFiles,
 }
 
 // Checks that a file holding `text` is read as `lines` at every partition count from 1 to a few more
@@ -116,7 +116,8 @@ manyBlocks()
 halfRead() = withFile("one\ntwo\n".repeat(2000), file ->
   val lines = textFile(file, 40).ok.get
   val before = fs.listDir("/dev/fd").ok.get.length
-  val streams = Vector.tabulate(40, index -> openPartition(lines, index))
+  val stage = finalStage(lines, executor = Sequential)
+  val streams = Vector.tabulate(40, stage.open)
   val firsts = streams.map(part -> part.next())
   assertEq(fs.listDir("/dev/fd").ok.get.length, before)
   assertEq(firsts.length, 40)

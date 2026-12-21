@@ -1,0 +1,157 @@
+module dev.avinlang.thresh
+
+import avin.collections.mutable.{LinkedMap, PriorityQueue}
+
+// What the map tasks of one shuffle left for its output partitions to read.
+//
+// The records are in blocks, one for each map task and output partition. A block is only written by
+// its own map task and only read once every map task has finished.
+trait ShuffleOutput[R]
+  // The blocks of output partition `partition`, each a stream, in the order of the map tasks.
+  blocks(partition: int) -> Iterator[Iterator[R]]
+
+  // Every record of output partition `partition`, block after block.
+  records(partition: int) -> Iterator[R] = blocks(partition).flatMap(block -> block)
+
+// The blocks of one map task, held in memory.
+private class TaskBlocks[R](partitions: int)
+  private val blocks = Array.tabulate(partitions, _ -> Buffer[R]())
+
+  // Puts `record` at the end of the block for output partition `partition`.
+  add(partition: int, record: R) = blocks(partition).addOne(record)
+
+  // The records for output partition `partition`, in the order they were added.
+  read(partition: int) -> Iterator[R] = blocks(partition).iterator()
+
+// A shuffle's output held in memory, the blocks of each map task in turn.
+private class MemoryOutput[R](tasks: Vector[TaskBlocks[R]]): ShuffleOutput[R]
+  override blocks(partition: int) -> Iterator[Iterator[R]] =
+    tasks.iterator().map(task -> task.read(partition))
+
+// Runs `input` as a map stage, one task for each of its partitions, sending every record to the
+// output partition `partitioner` names for its key.
+shuffle[R, K](
+    input: Stage[R],
+    partitioner: Partitioner[K],
+    keyOf: (R) -> K,
+    using executor: Executor,
+) -> ShuffleOutput[R] =
+  MemoryOutput(executor.runTasks(input.partitions, index ->
+    val blocks = TaskBlocks[R](partitioner.partitions)
+    for record in input.open(index) do blocks.add(partitioner.indexOf(keyOf(record)), record)
+    blocks))
+
+// The key of a key-value record.
+private keyOf[K, V](record: (K, V)) -> K = record.0
+
+// The stage after a shuffle that combines the values of each key.
+//
+// Each map task combines its own values first, starting a key with `first` and adding to it with
+// `add`, so one total for each of its keys crosses the shuffle; `merge` then combines the totals of
+// different tasks, in the order of the tasks.
+private combineStage[K, V, A](
+    input: Stage[(K, V)],
+    partitions: int,
+    first: (V) -> A,
+    add: (A, V) -> A,
+    merge: (A, A) -> A,
+    using executor: Executor,
+) -> Stage[(K, A)]
+  val totals = input.through(part -> combine(part, first, add))
+  val output = shuffle(totals, HashPartitioner[K](partitions), keyOf)
+  Stage(partitions, index -> combine(output.records(index), total -> total, merge))
+
+// One record for each key of `records`, its values combined in order, the keys in the order each is
+// first met.
+private combine[K, V, A](
+    records: Iterator[(K, V)],
+    first: (V) -> A,
+    add: (A, V) -> A,
+) -> Iterator[(K, A)]
+  val totals = LinkedMap[K, A]()
+  for (key, value) in records
+    totals(key) = totals.get(key) match
+      Some(total) -> add(total, value)
+      None -> first(value)
+  totals.iterator()
+
+// The stage after a shuffle that gathers the values of each key.
+private groupStage[K, V](
+    input: Stage[(K, V)],
+    partitions: int,
+    using executor: Executor,
+) -> Stage[(K, Vector[V])]
+  val output = shuffle(input, HashPartitioner[K](partitions), keyOf)
+  Stage(partitions, index ->
+    val groups = LinkedMap[K, Buffer[V]]()
+    for (key, value) in output.records(index) do groups.getOrElseUpdate(key, Buffer()).addOne(value)
+    groups.iterator().map(((key, values)) -> (key, values.toVector)))
+
+// The stage after two shuffles that gathers the values each side holds for each key. Both shuffles
+// divide keys alike, so partition `index` of one meets partition `index` of the other.
+private cogroupStage[K, V, W](
+    left: Stage[(K, V)],
+    right: Stage[(K, W)],
+    partitions: int,
+    using executor: Executor,
+) -> Stage[(K, (Vector[V], Vector[W]))]
+  val partitioner = HashPartitioner[K](partitions)
+  val lefts = shuffle(left, partitioner, keyOf)
+  val rights = shuffle(right, partitioner, keyOf)
+  Stage(partitions, index ->
+    val groups = LinkedMap[K, (Buffer[V], Buffer[W])]()
+    for (key, value) in lefts.records(index)
+      groups.getOrElseUpdate(key, (Buffer(), Buffer())).0.addOne(value)
+    for (key, value) in rights.records(index)
+      groups.getOrElseUpdate(key, (Buffer(), Buffer())).1.addOne(value)
+    groups.iterator().map(((key, (vs, ws))) -> (key, (vs.toVector, ws.toVector))))
+
+// The stage after a shuffle that keeps one of each set of equal records. Each map task drops its own
+// repeats before the shuffle.
+private distinctStage[T](input: Stage[T], partitions: int, using executor: Executor) -> Stage[T]
+  val firsts = input.through(part -> part.distinctBy(record -> record))
+  val output = shuffle(firsts, HashPartitioner[T](partitions), record -> record)
+  Stage(partitions, index -> output.records(index).distinctBy(record -> record))
+
+// The stage after a shuffle that puts every record in key order, across the partitions as well as
+// inside them.
+//
+// The tasks first sort their own partitions. The sorted runs give the sample of keys that decides the
+// output's ranges, so the input is read once; they are then divided by range, and each output
+// partition merges its blocks.
+private sortStage[K: Ord, V](
+    input: Stage[(K, V)],
+    partitions: int,
+    using executor: Executor,
+) -> Stage[(K, V)]
+  val runs = executor.runTasks(input.partitions, index -> input.open(index).toVector.sortBy(keyOf))
+  val bounds = rangeBounds(sampleKeys(runs, partitions), partitions)
+  val sorted = Stage(runs.length, index -> runs(index).iterator())
+  val output = shuffle(sorted, RangePartitioner(partitions, bounds), keyOf)
+  Stage(partitions, index -> mergeByKey(output.blocks(index)))
+
+// How many keys a sort samples for each partition of its input or its output, whichever has more.
+private val SamplesPerPartition = 100
+
+// Keys taken from the sorted `runs` at one even step, so that a run gives keys from its whole range
+// and a longer run gives more of them.
+private sampleKeys[K, V](runs: Vector[Vector[(K, V)]], partitions: int) -> Vector[K]
+  val records = runs.map(run -> long(run.length)).sum
+  val wanted = long(SamplesPerPartition) * long(max(partitions, runs.length))
+  val step = int(max(records / wanted, long(1)))
+  runs.flatMap(run -> (step / 2..<run.length by step).toVector.map(index -> run(index).0))
+
+// A run being merged: its next record, the run's place among the runs, and the records after it.
+private data Head[K, V](record: (K, V), place: int, rest: Iterator[(K, V)])
+
+// The records of `runs`, each in key order, as one stream in key order. Records with equal keys come
+// in the order of their runs.
+private mergeByKey[K: Ord, V](runs: Iterator[Iterator[(K, V)]]) -> Iterator[(K, V)]
+  val heads = PriorityQueue.withOrdering[Head[K, V]](
+    reverseOrder(compareBy(head -> (head.record.0, head.place)))
+  )
+  for (run, place) in runs.zipWithIndex if run.hasNext()
+    heads.addOne(Head(run.next(), place, run))
+  Iterator.unfold(heads, _ -> heads.dequeueOption().map(head ->
+    if head.rest.hasNext() then heads.addOne(Head(head.rest.next(), head.place, head.rest))
+    (head.record, heads)))

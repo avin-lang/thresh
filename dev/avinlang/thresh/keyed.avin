@@ -1,0 +1,108 @@
+// The steps of a dataset of key-value records, most of which bring the records of each key together.
+module dev.avinlang.thresh
+
+impl[K, V] Dataset[(K, V)]
+  // Each value replaced by `f` of it, under the same key and in the same partition.
+  mapValues[U](f: (V) -> U) -> Dataset[(K, U)] = ValuesMapped(self, f)
+
+  // The key of each record.
+  keys -> Dataset[K] = self.map(((key, _)) -> key)
+
+  // The value of each record.
+  values -> Dataset[V] = self.map(((_, value)) -> value)
+
+  // One record for each key, its values combined by `f`, in `partitions` partitions.
+  //
+  // `f` must be associative: each partition combines its own values first, so that one value for each
+  // of its keys crosses the shuffle. The values are combined in the order the records had.
+  //
+  // ```
+  // val words = parallelize(["to", "be", "or", "not", "to", "be"], 2)
+  // val counts = words.map(w -> (w, 1)).reduceByKey((a, b) -> a + b)
+  // println(counts.sortByKey().collect()) // [(be, 2), (not, 1), (or, 1), (to, 2)]
+  // ```
+  reduceByKey(f: (V, V) -> V, partitions: int = partitionCount(self)) -> Dataset[(K, V)]
+    requirePartitions(partitions)
+    ReducedByKey(self, partitions, f)
+
+  // One record for each key, its values gathered in the order the records had, in `partitions`
+  // partitions.
+  //
+  // Every value crosses the shuffle and a key's values are held in memory together, so a total of
+  // them is better made by [Dataset.reduceByKey] or [Dataset.aggregateByKey].
+  groupByKey(partitions: int = partitionCount(self)) -> Dataset[(K, Vector[V])]
+    requirePartitions(partitions)
+    GroupedByKey(self, partitions)
+
+  // One record for each key, its values added to a total of another type, in `partitions` partitions.
+  //
+  // Each partition starts a key's total from `zero`, evaluated anew each time, and adds its own values
+  // to it with `add`; `merge` then combines the partitions' totals in order. `zero` must be an identity
+  // of `merge`, or the answer depends on how the records were divided. No two totals share a `zero`, so
+  // `add` and `merge` may change the total they are given and answer it.
+  aggregateByKey[A](
+      zero: -> A,
+      add: (A, V) -> A,
+      merge: (A, A) -> A,
+      partitions: int = partitionCount(self),
+  ) -> Dataset[(K, A)]
+    requirePartitions(partitions)
+    AggregatedByKey(self, partitions, () -> zero, add, merge)
+
+  // For each key of either dataset, the values this one holds for it and the values `other` does, in
+  // `partitions` partitions. A key missing from one side has no values there.
+  cogroup[W](
+      other: Dataset[(K, W)],
+      partitions: int = max(partitionCount(self), partitionCount(other)),
+  ) -> Dataset[(K, (Vector[V], Vector[W]))]
+    requirePartitions(partitions)
+    Cogrouped(self, other, partitions)
+
+  // A record for each pair of a value here and a value in `other` under the same key. A key missing
+  // from either side is dropped.
+  join[W](
+      other: Dataset[(K, W)],
+      partitions: int = max(partitionCount(self), partitionCount(other)),
+  ) -> Dataset[(K, (V, W))] =
+    self.cogroup(other, partitions).flatMap(((key, (vs, ws))) -> pairs(key, vs, ws))
+
+  // The records of [Dataset.join], and one with `None` for each value here whose key `other` lacks.
+  leftJoin[W](
+      other: Dataset[(K, W)],
+      partitions: int = max(partitionCount(self), partitionCount(other)),
+  ) -> Dataset[(K, (V, Option[W]))] =
+    self.cogroup(other, partitions).flatMap(((key, (vs, ws))) -> pairs(key, vs, orNone(ws)))
+
+  // The records of [Dataset.join], and one with `None` for each value of `other` whose key is not
+  // here.
+  rightJoin[W](
+      other: Dataset[(K, W)],
+      partitions: int = max(partitionCount(self), partitionCount(other)),
+  ) -> Dataset[(K, (Option[V], W))] =
+    self.cogroup(other, partitions).flatMap(((key, (vs, ws))) -> pairs(key, orNone(vs), ws))
+
+  // The records of [Dataset.join], and one with `None` for each value on either side whose key the
+  // other side lacks.
+  fullJoin[W](
+      other: Dataset[(K, W)],
+      partitions: int = max(partitionCount(self), partitionCount(other)),
+  ) -> Dataset[(K, (Option[V], Option[W]))] =
+    self.cogroup(other, partitions).flatMap(((key, (vs, ws))) -> pairs(key, orNone(vs), orNone(ws)))
+
+impl[K: Ord, V] Dataset[(K, V)]
+  // The records in ascending key order, partition after partition, in `partitions` partitions.
+  // Records with equal keys keep their order and share a partition.
+  //
+  // The keys that divide the partitions are chosen from the records when an action runs the plan.
+  // `ds.map(((k, v)) -> (Reverse(k), v)).sortByKey()` sorts in descending order.
+  sortByKey(partitions: int = partitionCount(self)) -> Dataset[(K, V)]
+    requirePartitions(partitions)
+    SortedByKey(self, partitions)
+
+// A record under `key` for each pair of one of `lefts` and one of `rights`, made as they are read.
+private pairs[K, A, B](key: K, lefts: Vector[A], rights: Vector[B]) -> Iterator[(K, (A, B))] =
+  for a in lefts.view(), b in rights.view() yield (key, (a, b))
+
+// Each of `values` as a `Some`, or a single `None` where there are none.
+private orNone[A](values: Vector[A]) -> Vector[Option[A]] =
+  if values.isEmpty then [None] else values.map(value -> Some(value))

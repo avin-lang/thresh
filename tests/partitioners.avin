@@ -1,0 +1,97 @@
+module tests
+
+import dev.avinlang.thresh.{
+  HashPartitioner, Partitioner, RangePartitioner, parallelize, rangeBounds
+}
+
+// A key whose hash is chosen, to reach every kind of hash value.
+class Hashed(val code: long)
+
+impl Eq for Hashed
+  equals(other: Hashed) -> bool = code == other.code
+
+impl Hash for Hashed
+  hash() -> long = code
+
+@test("a hash partition is in range for every hash, the most negative included")
+hashInRange()
+  val codes = [long.MinValue, long.MinValue + 1, long(-1), long(0), long(1), long.MaxValue]
+  for partitions in [1, 2, 3, 7, 64, 1000, int.MaxValue], code in codes
+    val index = HashPartitioner[Hashed](partitions).indexOf(Hashed(code))
+    assert(index >= 0 && index < partitions, s"hash $code of $partitions partitions gives $index")
+
+@test("records whose keys have extreme hashes cross a shuffle")
+extremeHashesShuffle()
+  val codes = [long.MinValue, long(-1), long(0), long.MaxValue, long.MinValue]
+  val counts = parallelize(codes.map(code -> (Hashed(code), 1)), 2).reduceByKey((a, b) -> a + b, 3)
+  assertEq(
+    counts.map(((key, n)) -> (key.code, n)).collect().sorted,
+    [(long.MinValue, 2), (long(-1), 1), (long(0), 1), (long.MaxValue, 1)],
+  )
+
+@test("keys that hash alike and differ stay apart")
+collidingKeys()
+  val pairs = [(Clash("a"), 1), (Clash("b"), 2), (Clash("a"), 3)]
+  val totals = parallelize(pairs, 2).reduceByKey((a, b) -> a + b, 4)
+  assertEq(totals.map(((key, n)) -> (key.name, n)).collect().sorted, [("a", 4), ("b", 2)])
+
+// A key every one of which hashes alike.
+class Clash(val name: string)
+
+impl Eq for Clash
+  equals(other: Clash) -> bool = name == other.name
+
+impl Hash for Clash
+  hash() -> long = 5
+
+@test("a hash partitioner spreads keys that share a factor with the partition count")
+strideSpreads()
+  val partitioner = HashPartitioner[int](10)
+  val used = (0..<1000).toVector.map(n -> partitioner.indexOf(n * 10)).distinct
+  assertEq(used.length, 10)
+
+@test("a range partitioner puts each bound at the end of its partition")
+rangeIndex()
+  val ranges: Partitioner[int] = RangePartitioner(4, [10, 20, 30])
+  assertEq(ranges.partitions, 4)
+  assertEq(
+    [int.MinValue, 10, 11, 20, 21, 30, 31, int.MaxValue].map(key -> ranges.indexOf(key)),
+    [0, 0, 1, 1, 2, 2, 3, 3],
+  )
+
+@test("a range partitioner with fewer bounds leaves its last partitions empty")
+fewBounds()
+  val ranges = RangePartitioner(5, ["m"])
+  assertEq(["a", "m", "z"].map(key -> ranges.indexOf(key)), [0, 0, 1])
+  assertEq(RangePartitioner(3, Vector.empty[int]()).indexOf(9), 0)
+
+@test("a hash partitioner needs a partition", should_trap: "at least one partition, not 0")
+hashNoPartitions()
+  _ = HashPartitioner[int](0)
+
+@test("a range partitioner needs a partition", should_trap: "at least one partition, not -1")
+rangeNoPartitions()
+  _ = RangePartitioner(-1, Vector.empty[int]())
+
+@test(
+    "a range partitioner refuses more bounds than it can use",
+    should_trap: "at most 1 bounds, not 2",
+)
+rangeManyBounds()
+  _ = RangePartitioner(2, [1, 2])
+
+@test("a range partitioner refuses bounds out of order", should_trap: "in ascending order")
+rangeUnorderedBounds()
+  _ = RangePartitioner(3, [2, 1])
+
+@test("range bounds divide a sample evenly")
+evenBounds()
+  assertEq(rangeBounds([5, 1, 4, 2, 3, 6], 3), [2, 4])
+  assertEq(rangeBounds([3, 1, 2], 1), Vector.empty[int]())
+
+@test("range bounds of few or equal keys are fewer than the partitions could have")
+scarceBounds()
+  assertEq(rangeBounds(Vector.empty[int](), 4), Vector.empty[int]())
+  assertEq(rangeBounds([7], 4), Vector.empty[int]())
+  assertEq(rangeBounds([7, 7, 7, 7], 4), [7])
+  assertEq(rangeBounds([2, 1], 4), [1])

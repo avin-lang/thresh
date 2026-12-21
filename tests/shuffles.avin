@@ -1,0 +1,174 @@
+module tests
+
+import dev.avinlang.thresh.{Dataset, parallelize, partitionCount}
+
+// No records, in three partitions.
+noPairs() -> Dataset[(string, int)] = parallelize(Vector.empty[(string, int)](), 3)
+
+// Five records under three keys, in two partitions.
+fruit() -> Dataset[(string, int)] =
+  parallelize([("fig", 1), ("apple", 2), ("fig", 3), ("pear", 4), ("fig", 5)], 2)
+
+// How many records each partition of `dataset` holds.
+sizesOf[T](dataset: Dataset[T]) -> Vector[int] =
+  dataset.mapPartitions(part -> Iterator.single(part.size)).collect()
+
+@test("mapValues, keys and values keep the records' order")
+narrowKeyed()
+  assertEq(fruit().mapValues(n -> n * 10).collect().take(2), [("fig", 10), ("apple", 20)])
+  assertEq(fruit().keys.collect(), ["fig", "apple", "fig", "pear", "fig"])
+  assertEq(fruit().values.collect(), [1, 2, 3, 4, 5])
+  assertEq(noPairs().mapValues(n -> n + 1).count() + noPairs().keys.count(), long(0))
+
+@test("reduceByKey combines each key's values in order")
+reduceByKeyValues()
+  assertEq(
+    fruit().mapValues(n -> s"$n").reduceByKey((a, b) -> a + b).collect().sorted,
+    [("apple", "2"), ("fig", "135"), ("pear", "4")],
+  )
+
+@test("reduceByKey never calls its function for keys met once")
+reduceByKeySingles()
+  val ds = parallelize([("a", 1), ("b", 2)], 2).reduceByKey((_, _) -> fail("nothing to combine"))
+  assertEq(ds.collect().sorted, [("a", 1), ("b", 2)])
+
+@test("groupByKey gathers each key's values in order")
+groupByKeyValues()
+  assertEq(
+    fruit().groupByKey().collect().sorted,
+    [("apple", [2]), ("fig", [1, 3, 5]), ("pear", [4])],
+  )
+
+@test("aggregateByKey totals into another type")
+aggregateByKeyValues()
+  val spread = fruit().aggregateByKey(
+    (0, 0),
+    ((count, sum), n) -> (count + 1, sum + n),
+    ((c1, s1), (c2, s2)) -> (c1 + c2, s1 + s2),
+  )
+  assertEq(spread.collect().sorted, [("apple", (1, 2)), ("fig", (3, 9)), ("pear", (1, 4))])
+
+@test("distinct keeps one of each record, within and across partitions")
+distinctRecords()
+  assertEq(parallelize([3, 1, 3, 2, 1, 3], 3).distinct().collect().sorted, [1, 2, 3])
+  assertEq(parallelize(["x"].take(0), 2).distinct().collect(), Vector.empty[string]())
+  assertEq(parallelize([("a", 1), ("a", 2), ("a", 1)], 2).distinct().count(), long(2))
+
+@test("sortByKey orders keys and keeps equal keys in their order")
+sortByKeyStable()
+  val sorted = fruit().sortByKey(3)
+  assertEq(sorted.collect(), [("apple", 2), ("fig", 1), ("fig", 3), ("fig", 5), ("pear", 4)])
+
+@test("sortByKey sorts descending by a reversed key")
+sortDescending()
+  val sorted = fruit().map(((name, n)) -> (Reverse(n), name)).sortByKey()
+  assertEq(sorted.values.collect(), ["fig", "pear", "fig", "apple", "fig"])
+
+@test("sortByKey divides distinct keys evenly, whatever order they come in")
+sortBalanced()
+  val g = Samples(5)
+  val keys = Vector.tabulate(
+    20000,
+    n -> (n, g.pick(1000000)),
+  ).sortBy(((_, r)) -> r).map(((n, _)) -> n)
+  for inputs in [1, 8, 4000]
+    val sorted = parallelize(keys.map(n -> (n, n)), inputs).sortByKey(5)
+    assertEq(sorted.keys.collect(), (0..<20000).toVector)
+    for size in sizesOf(sorted) do assert((size - 4000).abs < 800, s"$size of 20000 records")
+
+@test("every shuffle of an empty dataset is empty and has its partitions")
+emptyShuffles()
+  val none = noPairs()
+  val shuffled = [
+    none.reduceByKey((a, b) -> a + b, 4),
+    none.aggregateByKey(0, (n, x) -> n + x, (a, b) -> a + b, 4),
+    none.groupByKey(4).mapValues(values -> values.length),
+    none.sortByKey(4),
+    none.distinct(4),
+    none.fullJoin(none, 4).mapValues(_ -> 1),
+  ]
+  for ds in shuffled
+    assertEq(partitionCount(ds), 4)
+    assertEq(sizesOf(ds), [0, 0, 0, 0])
+
+@test("input partitions that hold nothing change no answer")
+emptyInputPartitions()
+  val sparse = parallelize([("b", 1), ("a", 2), ("b", 3)], 9).filter(((_, n)) -> n != 2)
+  assertEq(sparse.reduceByKey((a, b) -> a + b).collect(), [("b", 4)])
+  assertEq(sparse.groupByKey(2).collect(), [("b", [1, 3])])
+  assertEq(sparse.sortByKey(2).collect(), [("b", 1), ("b", 3)])
+
+@test("one key shuffles into one partition")
+oneKey()
+  val same = parallelize(1..100, 6).map(x -> ("only", x))
+  assertEq(same.reduceByKey((a, b) -> a + b, 5).collect(), [("only", 5050)])
+  assertEq(same.groupByKey(5).collect(), [("only", (1..100).toVector)])
+  assertEq(same.sortByKey(5).values.collect(), (1..100).toVector)
+  assertEq(sizesOf(same.sortByKey(5)), [100, 0, 0, 0, 0])
+
+@test("more partitions than keys leaves the rest empty")
+morePartitionsThanKeys()
+  assertEq(sizesOf(fruit().reduceByKey((a, b) -> a + b, 50)).sum, 3)
+  assertEq(sizesOf(fruit().sortByKey(50)).length, 50)
+  assertEq(fruit().sortByKey(50).keys.distinct(40).count(), long(3))
+
+@test("a shuffle keeps its input's partition count, and a join the larger, unless told")
+defaultPartitionCounts()
+  val two = fruit()
+  assertEq(partitionCount(two.reduceByKey((a, b) -> a + b)), 2)
+  assertEq(partitionCount(two.sortByKey()), 2)
+  assertEq(partitionCount(two.distinct()), 2)
+  assertEq(partitionCount(two.join(noPairs())), 3)
+  assertEq(partitionCount(noPairs().leftJoin(two)), 3)
+  assertEq(partitionCount(two.cogroup(noPairs(), 1)), 1)
+
+@test("shuffles follow shuffles")
+chainedShuffles()
+  val byCount = fruit().mapValues(_ -> 1).reduceByKey((a, b) -> a + b).map(
+    ((name, n)) -> (n, name)
+  ).groupByKey(4).mapValues(names -> names.sorted).sortByKey(2)
+  assertEq(byCount.collect(), [(1, ["apple", "pear"]), (3, ["fig"])])
+
+@test("a shuffled dataset is an ordinary value: it unions and joins with itself")
+shuffledTwice()
+  val counts = fruit().reduceByKey((a, b) -> a + b)
+  assertEq(counts.union(counts).count(), long(6))
+  assertEq(counts.join(counts).values.map(((a, b)) -> a - b).collect(), [0, 0, 0])
+
+@test("a shuffle is a step the plan can be matched on")
+shuffleShape()
+  val plan = fruit().reduceByKey((a, b) -> a + b, 4)
+  val shape = plan match
+    Dataset.ReducedByKey(Dataset.Source(from, _), to, _) -> s"reduce by key, $from to $to"
+    _ -> "something else"
+  assertEq(shape, "reduce by key, 2 to 4")
+
+@test("the example in reduceByKey's documentation")
+wordCount()
+  val words = parallelize(["to", "be", "or", "not", "to", "be"], 2)
+  val counts = words.map(w -> (w, 1)).reduceByKey((a, b) -> a + b)
+  assertEq(counts.sortByKey().collect(), [("be", 2), ("not", 1), ("or", 1), ("to", 2)])
+
+@test("reduceByKey refuses no partitions", should_trap: "at least one partition, not 0")
+reduceNoPartitions()
+  _ = fruit().reduceByKey((a, b) -> a + b, 0)
+
+@test("aggregateByKey refuses no partitions", should_trap: "at least one partition, not 0")
+aggregateNoPartitions()
+  _ = fruit().aggregateByKey(0, (n, x) -> n + x, (a, b) -> a + b, 0)
+
+@test("groupByKey refuses a negative count", should_trap: "at least one partition, not -2")
+groupNoPartitions()
+  _ = fruit().groupByKey(-2)
+
+@test("sortByKey refuses no partitions", should_trap: "at least one partition, not 0")
+sortNoPartitions()
+  _ = fruit().sortByKey(0)
+
+@test("distinct refuses no partitions", should_trap: "at least one partition, not 0")
+distinctNoPartitions()
+  _ = fruit().distinct(0)
+
+@test("a join refuses no partitions", should_trap: "at least one partition, not 0")
+joinNoPartitions()
+  _ = fruit().join(fruit(), 0)

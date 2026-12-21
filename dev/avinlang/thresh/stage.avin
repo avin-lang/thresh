@@ -1,0 +1,38 @@
+module dev.avinlang.thresh
+
+// A run of steps with no shuffle inside: `partitions` partitions, each opened by `open` as a stream
+// that reads its input only as far as it is read, and that no other partition has to wait for.
+data Stage[T](partitions: int, open: (int) -> Iterator[T])
+
+impl[T] Stage[T]
+  // This stage with `step` applied to each partition's stream.
+  through[U](step: (Iterator[T]) -> Iterator[U]) -> Stage[U] =
+    Stage(partitions, index -> step(open(index)))
+
+  // This stage's partitions followed by `other`'s.
+  followedBy(other: Stage[T]) -> Stage[T] = Stage(partitions + other.partitions, index ->
+    if index < partitions then open(index) else other.open(index - partitions))
+
+// The last stage of `dataset`, ready to run. This is the meaning of every step.
+//
+// A shuffle ends one stage and begins the next, so every stage before the last runs here, once, on
+// `executor`; the last stage reads what the shuffles before it left. A plan with no shuffle is one
+// stage, and nothing runs until it is opened.
+finalStage[T](dataset: Dataset[T], using executor: Executor) -> Stage[T]
+finalStage(Source(partitions, open)) = Stage(partitions, open)
+finalStage(Mapped(input, f)) = finalStage(input).through(part -> part.map(f))
+finalStage(Filtered(input, keep)) = finalStage(input).through(part -> part.filter(keep))
+finalStage(FlatMapped(input, f)) = finalStage(input).through(part -> part.flatMap(f))
+finalStage(PartitionsMapped(input, f)) = finalStage(input).through(f)
+finalStage(ValuesMapped(input, f)) =
+  finalStage(input).through(part -> part.map(((key, value)) -> (key, f(value))))
+finalStage(Union(first, second)) = finalStage(first).followedBy(finalStage(second))
+finalStage(ReducedByKey(input, partitions, f)) =
+  combineStage(finalStage(input), partitions, value -> value, f, f)
+finalStage(AggregatedByKey(input, partitions, zero, add, merge)) =
+  combineStage(finalStage(input), partitions, value -> add(zero(), value), add, merge)
+finalStage(GroupedByKey(input, partitions)) = groupStage(finalStage(input), partitions)
+finalStage(Cogrouped(left, right, partitions)) =
+  cogroupStage(finalStage(left), finalStage(right), partitions)
+finalStage(SortedByKey(input, partitions)) = sortStage(finalStage(input), partitions)
+finalStage(Distinct(input, partitions)) = distinctStage(finalStage(input), partitions)

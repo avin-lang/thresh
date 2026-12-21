@@ -1,0 +1,110 @@
+module tests
+
+import avin.testing.{assertCompiles, assertRefused}
+import dev.avinlang.thresh.{Dataset, parallelize}
+
+// Ages by name: `ann` twice, `cid` only here.
+ages() -> Dataset[(string, int)] = parallelize(
+  [("ann", 30), ("bob", 40), ("ann", 31), ("cid", 50)],
+  3,
+)
+
+// Towns by name: `ann` and `bob` more than once between them, `dee` only here.
+towns() -> Dataset[(string, string)] =
+  parallelize([("bob", "York"), ("ann", "Hull"), ("dee", "Bath"), ("ann", "Ely")], 2)
+
+@test("cogroup gathers both sides of every key, in order")
+cogroupSides()
+  assertEq(
+    ages().cogroup(towns(), 4).collect().sorted,
+    [
+      ("ann", ([30, 31], ["Hull", "Ely"])),
+      ("bob", ([40], ["York"])),
+      ("cid", ([50], Vector.empty[string]())),
+      ("dee", (Vector.empty[int](), ["Bath"])),
+    ],
+  )
+
+@test("join pairs every value of a key with every value of the other side")
+joinPairs()
+  val joined = ages().join(towns()).collect()
+  assertEq(
+    joined.sorted,
+    [
+      ("ann", (30, "Ely")),
+      ("ann", (30, "Hull")),
+      ("ann", (31, "Ely")),
+      ("ann", (31, "Hull")),
+      ("bob", (40, "York")),
+    ],
+  )
+  assertEq(
+    joined.filter(((name, _)) -> name == "ann").map(((_, pair)) -> pair),
+    [(30, "Hull"), (30, "Ely"), (31, "Hull"), (31, "Ely")],
+  )
+
+@test("leftJoin keeps the values whose key the other side lacks")
+leftJoinKeeps()
+  val joined = ages().leftJoin(towns()).filter(((name, _)) -> name >= "bob").collect()
+  assertEq(joined.sorted, [("bob", (40, Some("York"))), ("cid", (50, None))])
+
+@test("rightJoin keeps the other side's values whose key is missing here")
+rightJoinKeeps()
+  val joined = ages().rightJoin(towns()).filter(((name, _)) -> name >= "bob").collect()
+  assertEq(joined.sorted, [("bob", (Some(40), "York")), ("dee", (None, "Bath"))])
+
+@test("fullJoin keeps both sides' unmatched values")
+fullJoinKeeps()
+  val joined = ages().fullJoin(towns()).filter(((name, _)) -> name >= "bob").collect()
+  assertEq(
+    joined.sorted,
+    [("bob", (Some(40), Some("York"))), ("cid", (Some(50), None)), ("dee", (None, Some("Bath")))],
+  )
+
+@test("joins with an empty side")
+emptySide()
+  val none = parallelize(Vector.empty[(string, string)](), 2)
+  assertEq(ages().join(none).count(), long(0))
+  assertEq(none.join(ages()).count(), long(0))
+  assertEq(ages().leftJoin(none).values.collect().sorted, [30, 31, 40, 50].map(n -> (n, None)))
+  assertEq(ages().rightJoin(none).count(), long(0))
+  assertEq(ages().fullJoin(none).count(), long(4))
+  assertEq(none.fullJoin(ages()).count(), long(4))
+
+@test("a join value that is itself None is told from a missing key")
+noneValues()
+  val left = parallelize([(1, None), (2, Some("x"))], 1)
+  val right = parallelize([(1, "one")], 1)
+  assertEq(
+    left.fullJoin(right).collect().sorted,
+    [(1, (Some(None), Some("one"))), (2, (Some(Some("x")), None))],
+  )
+
+@test("a key's pairs are made as they are read")
+largeCross()
+  val many = parallelize(1..20000, 2).map(x -> ("k", x))
+  assertEq(many.join(many).take(1), [("k", (1, 1))])
+
+// What a snippet needs to make a dataset.
+val imports = "import dev.avinlang.thresh.{Dataset, parallelize}\n\n"
+
+@test("the key-value steps are for datasets of pairs")
+pairsOnly()
+  assertCompiles(imports + "total(d: Dataset[(int, int)]) = d.reduceByKey((a, b) -> a + b)\n")
+  assertRefused(
+    imports + "total(d: Dataset[int]) = d.reduceByKey((a, b) -> a + b)\n",
+    "reduceByKey",
+    3,
+  )
+
+@test("a sort needs keys in an order")
+sortNeedsOrder()
+  val source = "import dev.avinlang.thresh.{Dataset}\n\nclass Key\n\n"
+    + "sorted(d: Dataset[(Key, int)]) = d.sortByKey()\n"
+  assertRefused(source, "Ord", 5)
+
+@test("a join needs both sides to have one key type")
+joinKeyTypes()
+  val source = imports
+    + "both(a: Dataset[(int, int)], b: Dataset[(string, int)]) = a.join(b)\n"
+  assertRefused(source, "Dataset[(string, int)]", 3)

@@ -7,6 +7,9 @@ module dev.avinlang.thresh
 // nothing; an action such as [Dataset.collect] hands the plan to an [Executor], which opens each
 // partition as a stream and reads it.
 //
+// The steps up to [Dataset.Union] make each partition from one partition of an input. The steps after
+// it shuffle: their `partitions` partitions each depend on every partition of the input.
+//
 // ```
 // val words = parallelize(["to", "be", "or", "not", "to", "be"], 2)
 // val lengths = words.map(w -> w.charCount).filter(n -> n > 2)
@@ -23,15 +26,43 @@ data Dataset[T]
   FlatMapped[A](input: Dataset[A], f: (A) -> Iterable[T])
   // Each partition of `input` replaced by what `f` makes of the whole partition.
   PartitionsMapped[A](input: Dataset[A], f: (Iterator[A]) -> Iterator[T])
+  // Each value of `input` replaced by `f` of it, under the same key.
+  ValuesMapped[K, V, U](input: Dataset[(K, V)], f: (V) -> U) -> Dataset[(K, U)]
   // The partitions of `first` followed by the partitions of `second`.
   Union(first: Dataset[T], second: Dataset[T])
+  // One record for each key of `input`, its values combined by `f`.
+  ReducedByKey[K, V](
+      input: Dataset[(K, V)],
+      partitions: int,
+      f: (V, V) -> V,
+  ) -> Dataset[(K, V)]
+  // One record for each key of `input`: totals started by `zero`, grown by `add`, joined by `merge`.
+  AggregatedByKey[K, V, A](
+      input: Dataset[(K, V)],
+      partitions: int,
+      zero: () -> A,
+      add: (A, V) -> A,
+      merge: (A, A) -> A,
+  ) -> Dataset[(K, A)]
+  // One record for each key of `input`, holding all its values.
+  GroupedByKey[K, V](input: Dataset[(K, V)], partitions: int) -> Dataset[(K, Vector[V])]
+  // One record for each key of `left` or `right`, holding its values on each side.
+  Cogrouped[K, V, W](
+      left: Dataset[(K, V)],
+      right: Dataset[(K, W)],
+      partitions: int,
+  ) -> Dataset[(K, (Vector[V], Vector[W]))]
+  // The records of `input` in key order.
+  SortedByKey[K: Ord, V](input: Dataset[(K, V)], partitions: int) -> Dataset[(K, V)]
+  // One of each set of equal records of `input`.
+  Distinct(input: Dataset[T], partitions: int)
 
 // A dataset of `items`, split into `partitions` runs of consecutive items whose sizes differ by at
 // most one.
 //
 // The items are copied once, when the dataset is made; each partition then streams its own run.
 parallelize[T](items: Iterable[T], partitions: int) -> Dataset[T]
-  require(partitions > 0, s"a dataset needs at least one partition, not $partitions")
+  requirePartitions(partitions)
   val records = items.toVector
   Source(partitions, index -> run(records, partitions, index).iterator())
 
@@ -42,26 +73,21 @@ private run[T](records: Vector[T], runs: int, index: int) -> Vector[T]
   records.slice(int(start), int(end))
 
 // How many partitions `dataset` has. A step that works record by record keeps its input's
-// partitions; a union has both inputs'.
+// partitions; a union has both inputs'; a shuffle has as many as it was asked for.
 partitionCount[T](dataset: Dataset[T]) -> int
 partitionCount(Source(partitions, _)) = partitions
 partitionCount(Mapped(input, _)) = partitionCount(input)
 partitionCount(Filtered(input, _)) = partitionCount(input)
 partitionCount(FlatMapped(input, _)) = partitionCount(input)
 partitionCount(PartitionsMapped(input, _)) = partitionCount(input)
+partitionCount(ValuesMapped(input, _)) = partitionCount(input)
 partitionCount(Union(first, second)) = partitionCount(first) + partitionCount(second)
-
-// The records of partition `index` of `dataset`, as a stream that reads its source only as far as
-// it is read. This is the meaning of every step; an executor decides only when each partition runs.
-openPartition[T](dataset: Dataset[T], index: int) -> Iterator[T]
-openPartition(Source(_, open), index) = open(index)
-openPartition(Mapped(input, f), index) = openPartition(input, index).map(f)
-openPartition(Filtered(input, keep), index) = openPartition(input, index).filter(keep)
-openPartition(FlatMapped(input, f), index) = openPartition(input, index).flatMap(f)
-openPartition(PartitionsMapped(input, f), index) = f(openPartition(input, index))
-openPartition(Union(first, second), index) =
-  val split = partitionCount(first)
-  if index < split then openPartition(first, index) else openPartition(second, index - split)
+partitionCount(ReducedByKey(_, partitions, _)) = partitions
+partitionCount(AggregatedByKey(_, partitions, _, _, _)) = partitions
+partitionCount(GroupedByKey(_, partitions)) = partitions
+partitionCount(Cogrouped(_, _, partitions)) = partitions
+partitionCount(SortedByKey(_, partitions)) = partitions
+partitionCount(Distinct(_, partitions)) = partitions
 
 impl[T] Dataset[T]
   // Each record replaced by `f` of it.
@@ -79,6 +105,11 @@ impl[T] Dataset[T]
 
   // This dataset's partitions followed by `other`'s.
   union(other: Dataset[T]) -> Dataset[T] = Union(self, other)
+
+  // One of each set of equal records, in `partitions` partitions.
+  distinct(partitions: int = partitionCount(self)) -> Dataset[T]
+    requirePartitions(partitions)
+    Distinct(self, partitions)
 
   // Every record, partition by partition, in order.
   collect(using executor: Executor = Sequential) -> Vector[T] =

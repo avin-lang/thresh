@@ -55,8 +55,8 @@ impl[T: Display] Dataset[T]
   // text holds a line end reads back as more than one line.
   saveAsTextFile(dir: string, using executor: Executor = Sequential) -> Result[unit, IoError]
     fs.createDir(dir)?
-    val written = executor.runTasks(partitionCount(self), index ->
-      writeRecords(f"$dir/part-${index}%05d", openPartition(self, index)))
+    val written = executor.runNumbered(self, (index, part) ->
+      writeRecords(f"$dir/part-${index}%05d", part))
     written.find(outcome -> outcome.isErr).getOrElse(Ok(()))
 
 // Writes each of `records` to the new file `name`, a line each.

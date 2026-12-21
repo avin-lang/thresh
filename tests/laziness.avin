@@ -1,6 +1,8 @@
 module tests
 
-import dev.avinlang.thresh.{parallelize, partitionCount}
+import dev.avinlang.thresh.{
+  Dataset, Executor, Sequential, parallelize, partitionCount, textFiles,
+}
 
 @test("a transformation alone runs nothing")
 transformationsRunNothing()
@@ -52,3 +54,110 @@ mapPartitionsLazy()
   assertEq(calls.count, 0)
   _ = ds.count()
   assertEq(calls.count, 2)
+
+// An executor that notes how many tasks each stage had and passes them on to `Sequential`.
+class StageLog(val stages: Buffer[int]): Executor
+  override runTasks[R](count: int, task: (int) -> R) -> Vector[R]
+    stages.addOne(count)
+    Sequential.runTasks(count, task)
+
+// The task counts of the stages that collecting `dataset` runs, in order.
+stagesOf[T](dataset: Dataset[T]) -> Vector[int]
+  val log = StageLog(Buffer())
+  _ = dataset.collect(executor = log)
+  log.stages.toVector
+
+// Three partitions of ten records under four keys, each passed through `calls`.
+countedPairs(calls: Calls) -> Dataset[(int, int)] =
+  parallelize(1..10, 3).map(x -> calls.seen((x % 4, x)))
+
+@test("adding a shuffle runs nothing, not even a sort's sampling")
+shufflesRunNothing()
+  val calls = Calls(0)
+  val pairs = countedPairs(calls)
+  val plans = [
+    pairs.reduceByKey((a, b) -> calls.seen(a + b)),
+    pairs.aggregateByKey(calls.seen(0), (n, x) -> calls.seen(n + x), (a, b) -> calls.seen(a + b)),
+    pairs.sortByKey(),
+    pairs.distinct(),
+    pairs.groupByKey().mapValues(values -> calls.seen(values.sum)),
+    pairs.join(pairs).map(((key, (a, b))) -> (key, calls.seen(a + b))),
+  ]
+  assertEq(plans.map(plan -> partitionCount(plan)), [3, 3, 3, 3, 3, 3])
+  assertEq(calls.count, 0)
+
+@test("each map task of a shuffle runs once per action, however many partitions read its output")
+mapTasksRunOnce()
+  val opened = Calls(0)
+  val seen = Calls(0)
+  val pairs = countedPairs(seen).mapPartitions(part -> opened.seen(part))
+  val plans = [
+    pairs.reduceByKey((a, b) -> a + b, 7),
+    pairs.aggregateByKey(0, (n, x) -> n + x, (a, b) -> a + b, 7),
+    pairs.groupByKey(7).mapValues(values -> values.sum),
+    pairs.sortByKey(7),
+    pairs.distinct(7),
+    pairs.cogroup(parallelize([(1, 1)], 2), 7).mapValues(((left, _)) -> left.sum),
+  ]
+  for plan in plans, executor in executors
+    opened.count = 0
+    seen.count = 0
+    _ = plan.count(executor = executor)
+    assertEq((opened.count, seen.count), (3, 10))
+    _ = plan.collect(executor = executor)
+    assertEq((opened.count, seen.count), (6, 20))
+
+@test("a plan is one stage of tasks for each shuffle's input and one for the rest")
+stagesAreCut()
+  val pairs = countedPairs(Calls(0))
+  val totals = pairs.reduceByKey((a, b) -> a + b, 5)
+  assertEq(stagesOf(pairs), [3])
+  assertEq(stagesOf(totals), [3, 5])
+  assertEq(stagesOf(totals.mapValues(n -> n + 1).filter(_ -> true)), [3, 5])
+  assertEq(stagesOf(totals.map(((k, n)) -> (n, k)).groupByKey(2)), [3, 5, 2])
+  assertEq(stagesOf(pairs.join(totals, 4)), [3, 3, 5, 4])
+  assertEq(stagesOf(pairs.union(totals)), [3, 8])
+
+@test("a sort reads its input in one stage and divides the sorted runs in another")
+sortStages()
+  assertEq(stagesOf(countedPairs(Calls(0)).sortByKey(5)), [3, 3, 5])
+
+@test("one value for each key of a map partition crosses a combining shuffle")
+mapSideCombining()
+  val merged = Calls(0)
+  val ones = parallelize(1..1000, 4).map(x -> (x % 2, 1))
+  val counts = ones.aggregateByKey(0, (n, x) -> n + x, (a, b) -> merged.seen(a + b), 3)
+  assertEq(counts.collect().sorted, [(0, 500), (1, 500)])
+  assertEq(merged.count, 6)
+
+@test("the zero of aggregateByKey is made anew for each key of each map partition")
+freshZeros()
+  val zeros = Calls(0)
+  val pairs = parallelize([("a", 1), ("b", 2), ("a", 3), ("a", 4)], 2)
+  val gathered = pairs.aggregateByKey(
+    zeros.seen(Buffer[int]()),
+    (values, x) ->
+      values.addOne(x)
+      values,
+    (left, right) ->
+      left.addAll(right)
+      left,
+  )
+  val vectors = gathered.mapValues(values -> values.toVector)
+  assertEq(vectors.collect().sorted, [("a", [1, 3, 4]), ("b", [2])])
+  assertEq(zeros.count, 3)
+  assertEq(vectors.collect().sorted, [("a", [1, 3, 4]), ("b", [2])])
+
+@test("taking part of a shuffled dataset leaves the next action whole")
+takeThenCollect()
+  val sorted = parallelize(1..20, 4).map(x -> (-x, x)).sortByKey(3)
+  assertEq(sorted.take(2), [(-20, 20), (-19, 19)])
+  assertEq(sorted.count(), long(20))
+
+@test("saving a shuffled dataset runs each stage once")
+saveRunsStagesOnce() = inTempDir(dir ->
+  val log = StageLog(Buffer())
+  val sorted = parallelize([3, 1, 2], 2).map(x -> (x, x)).sortByKey(3).values
+  sorted.saveAsTextFile(s"$dir/out", executor = log).ok.get
+  assertEq(log.stages.toVector, [2, 2, 3])
+  assertEq(textFiles(s"$dir/out").ok.get.collect(), ["1", "2", "3"]))
