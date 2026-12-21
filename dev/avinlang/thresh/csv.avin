@@ -29,7 +29,8 @@ impl Error for BadRow
 // header that is not CSV.
 //
 // **A row is one line.** A range of bytes cannot tell a line end inside a quoted field from one that
-// ends a row, so a field that holds one makes its lines [BadRow]s.
+// ends a row, so no field may hold one. Where a field does, the first and last lines of its row are
+// [BadRow]s, but a line wholly inside the field can read as a row of its own.
 csvFile(name: string, delimiter: char = ',') -> Result[
   Dataset[Result[CsvRecord, BadRow]],
   IoError | CsvError,
