@@ -66,14 +66,14 @@ class RecordReader(private val pieces: Iterator[Array[byte]])
   // Whether there are bytes left to read.
   hasMore() -> bool
     while cursor == chunk.length
-      if !pieces.hasNext() then return false
+      if not pieces.hasNext() then return false
       chunk = pieces.next()
       cursor = 0
     true
 
   // The next byte.
   readByte() -> byte
-    if !hasMore() then fail("a spilled record ends before its last byte")
+    if not hasMore() then fail("a spilled record ends before its last byte")
     cursor += 1
     chunk(cursor - 1)
 
@@ -103,7 +103,10 @@ class RecordReader(private val pieces: Iterator[Array[byte]])
 // The `count` records `input` holds, each read when it is asked for. The count, not the end of the
 // bytes, ends the stream, since a record of some types (`unit`, a data type with no fields) is no
 // bytes at all.
-private class Decoded[R: Spillable](private val input: RecordReader, private var count: long): Iterator[R]
+private class Decoded[R: Spillable](
+    private val input: RecordReader,
+    private var count: long,
+): Iterator[R]
   override hasNext() -> bool = count > 0
 
   override next() -> R
@@ -242,4 +245,6 @@ impl ShapeBuilder[string] for FieldReader
 impl FieldReader
   field[F: Spillable](f: FieldShape) -> Result[F, string] = Ok(F.readFrom(input))
 
-  missing[F: Spillable](f: FieldShape) -> Result[F, string] = Err(s"the field `${f.name}` is missing")
+  missing[F: Spillable](f: FieldShape) -> Result[F, string] = Err(
+    s"the field `${f.name}` is missing"
+  )

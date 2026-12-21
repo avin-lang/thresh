@@ -27,7 +27,7 @@ impl[K: Spillable, V: Sendable] Dataset[(K, V)]
       @sendable merge: (A, A) -> A,
       partitions: int = partitionCount(self),
   ) -> Dataset[(K, A)]
-    requirePartitions(partitions)
+    require partitions > 0, tooFewPartitions(partitions)
     AggregatedByKey(self, partitions, () -> zero, add, merge)
 
 impl[K: Spillable, V: Spillable] Dataset[(K, V)]
@@ -42,7 +42,7 @@ impl[K: Spillable, V: Spillable] Dataset[(K, V)]
   // println(counts.sortByKey().collect()) // [(be, 2), (not, 1), (or, 1), (to, 2)]
   // ```
   reduceByKey(@sendable f: (V, V) -> V, partitions: int = partitionCount(self)) -> Dataset[(K, V)]
-    requirePartitions(partitions)
+    require partitions > 0, tooFewPartitions(partitions)
     ReducedByKey(self, partitions, f)
 
   // One record for each key, its values gathered in the order the records had, in `partitions`
@@ -51,7 +51,7 @@ impl[K: Spillable, V: Spillable] Dataset[(K, V)]
   // Every value crosses the shuffle and a key's values are held in memory together, so a total of
   // them is better made by [Dataset.reduceByKey] or [Dataset.aggregateByKey].
   groupByKey(partitions: int = partitionCount(self)) -> Dataset[(K, Vector[V])]
-    requirePartitions(partitions)
+    require partitions > 0, tooFewPartitions(partitions)
     GroupedByKey(self, partitions)
 
   // For each key of either dataset, the values this one holds for it and the values `other` does, in
@@ -60,7 +60,7 @@ impl[K: Spillable, V: Spillable] Dataset[(K, V)]
       other: Dataset[(K, W)],
       partitions: int = max(partitionCount(self), partitionCount(other)),
   ) -> Dataset[(K, (Vector[V], Vector[W]))]
-    requirePartitions(partitions)
+    require partitions > 0, tooFewPartitions(partitions)
     Cogrouped(self, other, partitions)
 
   // A record for each pair of a value here and a value in `other` under the same key. A key missing
@@ -101,7 +101,7 @@ impl[K: Ord & Spillable, V: Spillable] Dataset[(K, V)]
   // The keys that divide the partitions are chosen from the records when an action runs the plan.
   // `ds.map(((k, v)) -> (Reverse(k), v)).sortByKey()` sorts in descending order.
   sortByKey(partitions: int = partitionCount(self)) -> Dataset[(K, V)]
-    requirePartitions(partitions)
+    require partitions > 0, tooFewPartitions(partitions)
     SortedByKey(self, partitions)
 
 // A record under `key` for each pair of one of `lefts` and one of `rights`, made as they are read.

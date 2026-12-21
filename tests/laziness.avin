@@ -30,7 +30,9 @@ actionsRunThePlan()
 filterThenMapCalls()
   val tested = Calls()
   val mapped = Calls()
-  _ = parallelize(1..10, 2).filter(x -> tested.seen(x) % 2 == 0).map(x -> mapped.seen(x)).collect()
+  _ = parallelize(1..10, 2).filter(
+    x -> tested.seen(x) rem 2 == 0
+  ).map(x -> mapped.seen(x)).collect()
   assertEq(tested.count, 10)
   assertEq(mapped.count, 5)
 
@@ -69,7 +71,7 @@ stagesOf[T: Sendable](dataset: Dataset[T]) -> Vector[int]
 
 // Three partitions of ten records under four keys, each passed through `calls`.
 countedPairs(calls: Calls) -> Dataset[(int, int)] =
-  parallelize(1..10, 3).map(x -> calls.seen((x % 4, x)))
+  parallelize(1..10, 3).map(x -> calls.seen((x rem 4, x)))
 
 @test("adding a shuffle runs nothing, not even a sort's sampling")
 shufflesRunNothing()
@@ -125,7 +127,7 @@ sortStages()
 @test("one value for each key of a map partition crosses a combining shuffle")
 mapSideCombining()
   val merged = Calls()
-  val ones = parallelize(1..1000, 4).map(x -> (x % 2, 1))
+  val ones = parallelize(1..1000, 4).map(x -> (x rem 2, 1))
   val counts = ones.aggregateByKey(0, (n, x) -> n + x, (a, b) -> merged.seen(a + b), 3)
   assertEq(counts.collect().sorted, [(0, 500), (1, 500)])
   assertEq(merged.count, 6)

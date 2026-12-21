@@ -6,5 +6,5 @@ package {
 }
 
 dependencies {
-  csv { git = "github.com/avin-lang/csv", version = "0.0.1" }
+  csv { git = "github.com/avin-lang/csv", version = "0.0.2" }
 }

@@ -58,7 +58,7 @@ class Samples(var state: long)
     state
 
   // A value from 0 up to but not including `n`.
-  pick(n: int) -> int = int(((next() & long.MaxValue) >> 16) % long(n))
+  pick(n: int) -> int = int(((next() & long.MaxValue) >> 16) rem long(n))
 
   // Up to `max` integers between -50 and 49.
   ints(max: int) -> Vector[int] = Vector.tabulate(pick(max + 1), _ -> pick(100) - 50)

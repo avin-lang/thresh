@@ -80,7 +80,7 @@ private class BlockWriter[R: Spillable](
       memory.hold(uncounted)
       counted += uncounted
       uncounted = 0
-    if memory.wouldPass(uncounted) && counted + uncounted >= memory.leastSpill then spill()
+    if memory.wouldPass(uncounted) and counted + uncounted >= memory.leastSpill then spill()
 
   // What the task leaves for the output partitions. What it still holds stays in memory if the
   // shuffle's budget has room for it, and goes to the spill file if not.
@@ -90,7 +90,10 @@ private class BlockWriter[R: Spillable](
     TaskBlocks(
       file.map(spills -> spills.path).getOrElse(""),
       spilled.map(segments -> segments.toVector),
-      Vector.tabulate(partitions, index -> HeldBlock(blocks(index).toArraySeq(), heldRecords(index))),
+      Vector.tabulate(
+        partitions,
+        index -> HeldBlock(blocks(index).toArraySeq(), heldRecords(index)),
+      ),
     )
 
   // Appends every block that holds a record to the spill file, and empties it.
@@ -284,7 +287,7 @@ private class RunWriter[K: Ord & Spillable, V: Spillable](
       memory.hold(uncounted)
       counted += uncounted
       uncounted = 0
-    if memory.wouldPass(uncounted) && counted + uncounted >= memory.leastSpill then spill()
+    if memory.wouldPass(uncounted) and counted + uncounted >= memory.leastSpill then spill()
 
   // The runs the task leaves. The last stays in memory if the shuffle's budget has room for it.
   finish() -> SortedRuns[K, V]
@@ -333,7 +336,7 @@ private class RunWriter[K: Ord & Spillable, V: Spillable](
   // Whether the last [MergeWidth] runs are all of one level.
   private tailIsOneLevel() -> bool =
     runs.length >= MergeWidth
-      && runs.toVector.drop(runs.length - MergeWidth).forall(run -> run.level == runs.last.level)
+      and runs.toVector.drop(runs.length - MergeWidth).forall(run -> run.level == runs.last.level)
 
   // Appends `records`, `count` of them in key order, to `spills` as one run of level `level`.
   private writeRun(spills: SpillFile, records: Iterator[(K, V)], count: long, level: int) -> Run[K]
@@ -342,7 +345,7 @@ private class RunWriter[K: Ord & Spillable, V: Spillable](
     val step = sampleStep(count, wanted)
     var index: long = 0
     for record in records
-      if index % step == step / 2 then sample.addOne(Weighted(record.0, step))
+      if index rem step == step / 2 then sample.addOne(Weighted(record.0, step))
       index += 1
       record.writeTo(piece)
       if piece.length >= PieceBytes
@@ -356,7 +359,7 @@ private class RunWriter[K: Ord & Spillable, V: Spillable](
   private sampleOf(records: Iterator[(K, V)], count: long) -> Vector[Weighted[K]]
     val step = sampleStep(count, wanted)
     val sample = Buffer[Weighted[K]]()
-    for (record, index) in records.zipWithIndex if long(index) % step == step / 2
+    for (record, index) in records.zipWithIndex if long(index) rem step == step / 2
       sample.addOne(Weighted(record.0, step))
     sample.toVector
 
@@ -395,7 +398,7 @@ private weightedBounds[K: Ord](sample: Vector[Weighted[K]], partitions: int) -> 
   var seen: long = 0
   for weighted in keys
     seen += weighted.weight
-    while run < partitions && seen >=total * long(run) / long(partitions)
+    while run < partitions and seen >= total * long(run) / long(partitions)
       if total * long(run) / long(partitions) > 0 then bounds.addOne(weighted.key)
       run += 1
   bounds.toVector.distinct

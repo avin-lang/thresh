@@ -43,7 +43,7 @@ csvFile(
     partitions: int,
     delimiter: char = ',',
 ) -> Result[Dataset[Result[CsvRecord, BadRow]], IoError | CsvError]
-  requireSplits(partitions)
+  require partitions > 0, tooFewSplits(partitions)
   recordsOf(name, splitFile(name, _ -> partitions)?, delimiter)
 
 // The rows in `splits` of the file `name` under the header its first row gives.

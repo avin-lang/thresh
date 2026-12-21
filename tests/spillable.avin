@@ -64,8 +64,15 @@ realBits()
 @test("small numbers of either sign are short, and the extremes take ten bytes")
 numberLengths()
   for (n, length) in [
-    (long(0), 1), (long(63), 1), (long(-64), 1), (long(64), 2), (long(-65), 2),
-    (long(8191), 2), (long(8192), 3), (long.MaxValue, 10), (long.MinValue, 10),
+    (long(0), 1),
+    (long(63), 1),
+    (long(-64), 1),
+    (long(64), 2),
+    (long(-65), 2),
+    (long(8191), 2),
+    (long(8192), 3),
+    (long.MaxValue, 10),
+    (long.MinValue, 10),
   ]
     assertEq(bytesOf(n).length, length)
   assertEq(bytesOf(int.MinValue).length, 5)
@@ -114,7 +121,7 @@ sequence()
   val reader = RecordReader(piecesOf(out.toArray(), 3))
   assertEq(Vector.tabulate(4, _ -> Reading.readFrom(reader)), readings)
   assertEq(string.readFrom(reader), "end")
-  assert(!reader.hasMore())
+  assert(not reader.hasMore())
 
 @test("a writer forgets what it wrote when cleared, and counts what it holds")
 writerLength()

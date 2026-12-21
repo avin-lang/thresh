@@ -11,7 +11,7 @@ val DefaultSplitBytes = long(32 * 1024 * 1024)
 // How many partitions a file of `bytes` bytes is given by default: one for every
 // [DefaultSplitBytes] or part of it, and one for an empty file.
 defaultPartitions(bytes: long) -> int
-  require(bytes >= 0, s"a file cannot hold $bytes bytes")
+  require bytes >= 0, s"a file cannot hold $bytes bytes"
   if bytes == 0 then 1 else int((bytes - 1) / DefaultSplitBytes + 1)
 
 // The lines of the file `name`, without their line ends, in about 32 MiB of the file a partition.
@@ -28,7 +28,7 @@ textFile(name: string) -> Result[Dataset[string], IoError] =
 // The lines of the file `name`, as [textFile] reads them, in exactly `partitions` partitions. Some are
 // empty where the file has fewer lines than that.
 textFile(name: string, partitions: int) -> Result[Dataset[string], IoError]
-  requireSplits(partitions)
+  require partitions > 0, tooFewSplits(partitions)
   splitFile(name, _ -> partitions).map(textOf)
 
 // The lines of many files, one file after another in the order of their names, each split as
@@ -43,7 +43,7 @@ textFiles(pattern: string) -> Result[Dataset[string], IoError] =
 // The lines of many files, as [textFiles] reads them, each file in exactly `partitionsPerFile`
 // partitions.
 textFiles(pattern: string, partitionsPerFile: int) -> Result[Dataset[string], IoError]
-  requireSplits(partitionsPerFile)
+  require partitionsPerFile > 0, tooFewSplits(partitionsPerFile)
   splitFiles(pattern, _ -> partitionsPerFile).map(textOf)
 
 impl[T: Display & Sendable] Dataset[T]
@@ -72,9 +72,9 @@ private data Split(file: string, start: long, end: long)
 // A line and the offset in its file of its first byte.
 private data Line(offset: long, text: string)
 
-// Traps unless a file may be split into `partitions`.
-private requireSplits(partitions: int) =
-  require(partitions > 0, s"a file needs at least one partition, not $partitions")
+// What is said of a file asked to be split into `partitions` when that is none or fewer.
+private tooFewSplits(partitions: int) -> string =
+  s"a file needs at least one partition, not $partitions"
 
 // The file `name` cut into as many splits as `partitionsFor` says for its size. The file is opened, so
 // one that cannot be read is found here.
@@ -92,7 +92,7 @@ private splitFile(name: string, partitionsFor: (long) -> int) -> Result[Vector[S
 
 // Where the `index`th of `count` nearly equal ranges of `size` bytes starts.
 private cut(size: long, index: int, count: int) -> long =
-  size / long(count) * long(index) + size % long(count) * long(index) / long(count)
+  size / long(count) * long(index) + size rem long(count) * long(index) / long(count)
 
 // The splits of every file `pattern` names, in the order of the files' names.
 private splitFiles(pattern: string, partitionsFor: (long) -> int) -> Result[Vector[Split], IoError]
@@ -104,8 +104,8 @@ private splitFiles(pattern: string, partitionsFor: (long) -> int) -> Result[Vect
 
 // The files in the directory `pattern`, or those the glob `pattern` finds.
 private filesOf(pattern: string) -> Result[Vector[string], IoError]
-  if !fs.isDir(pattern) then return Ok(fs.glob(pattern).filter(fs.isFile))
-  val names = fs.listDir(pattern)?.filter(name -> !name.startsWith("."))
+  if not fs.isDir(pattern) then return Ok(fs.glob(pattern).filter(fs.isFile))
+  val names = fs.listDir(pattern)?.filter(name -> not name.startsWith("."))
   Ok(names.map(name -> s"$pattern/$name").filter(fs.isFile))
 
 // The text of the lines of `splits`, a partition for each split.
