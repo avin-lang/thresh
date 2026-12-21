@@ -1,0 +1,100 @@
+// The data the jobs read. Every file comes from a fixed seed, so a size names the same bytes on every
+// run.
+module generate
+
+import avin.fs
+import avin.io.IoError
+import avin.math.{exp, log}
+import avin.random.Random
+
+// The text the word count reads, in `dir`.
+textIn(dir: string) -> string = s"$dir/words.txt"
+
+// The sales records the group-and-aggregate reads, in `dir`.
+salesIn(dir: string) -> string = s"$dir/sales.csv"
+
+// The customers the join reads, in `dir`.
+customersIn(dir: string) -> string = s"$dir/customers.txt"
+
+// The orders the join reads, in `dir`.
+ordersIn(dir: string) -> string = s"$dir/orders.txt"
+
+// The lines the sort reads, in `dir`.
+linesIn(dir: string) -> string = s"$dir/lines.txt"
+
+// Writes the input of all four jobs to the directory `dir`, about `bytes` bytes for each job.
+generateAll(dir: string, bytes: long) -> Result[unit, IoError]
+  generateText(textIn(dir), bytes)?
+  generateSales(salesIn(dir), bytes)?
+  val customers = max(bytes / 1000, long(1))
+  generateCustomers(customersIn(dir), customers)?
+  generateOrders(ordersIn(dir), bytes - fs.size(customersIn(dir))?, customers)?
+  generateLines(linesIn(dir), bytes)
+
+// Writes to the new file `name` the lines `line` makes of 0, 1 and so on, until it holds `bytes` bytes.
+private writeUntil(name: string, bytes: long, line: (long) -> string) -> Result[unit, IoError]
+  val file = fs.create(name)?
+  defer file.close()
+  var written: long = 0
+  var index: long = 0
+  while written < bytes
+    val text = line(index)
+    file.writeText(text)?
+    written += long(text.byteLength)
+    index += 1
+  file.close()
+
+// How many words the text draws from. The most common are drawn about as often as in natural text:
+// the word of rank `n` about `1 / n` as often as the first.
+private val VocabularySize = 200000
+
+// Lines of twelve words, the word of rank `n` drawn about `1 / n` as often as the first.
+generateText(name: string, bytes: long) -> Result[unit, IoError]
+  val random = Random(1)
+  val vocabulary = Vector.tabulate(VocabularySize, word)
+  val scale = log(real(VocabularySize))
+  writeUntil(name, bytes, _ ->
+    Vector.fill(12, vocabulary(int(exp(random.nextReal() * scale)) - 1)).mkString("", " ", "\n"))
+
+// The word of rank `rank`: its number written in base 26 with the letters as digits.
+private word(rank: int) -> string =
+  val letter = string.fromUtf8Lossy([byte(int('a') + rank rem 26)])
+  if rank < 26 then letter else s"${word(rank / 26)}$letter"
+
+// The regions a sale is made in.
+private val Regions: Vector[string] = [
+  "north", "south", "east", "west", "centre", "coast", "highlands", "islands", "lakes", "valley",
+  "border", "capital",
+]
+
+// A CSV file of sales under a header: 12 regions of 5,000 products each.
+generateSales(name: string, bytes: long) -> Result[unit, IoError]
+  val random = Random(2)
+  writeUntil(name, bytes, index ->
+    if index == 0 then "sale,region,product,quantity,cents\n"
+    else
+      val region = Regions(random.nextInt(Regions.length))
+      val product = random.nextInt(5000)
+      s"$index,$region,product-$product,${random.between(1, 20)},${random.between(100, 100000)}\n")
+
+// Customers `1` up to `count`, each with a country and a name.
+private generateCustomers(name: string, count: long) -> Result[unit, IoError]
+  val random = Random(3)
+  val file = fs.create(name)?
+  defer file.close()
+  for id in long(1)..count
+    file.writeText(s"$id,country-${random.nextInt(150)},customer number $id\n")?
+  file.close()
+
+// Orders of `customers` customers, one in eleven of them of a customer there is no record of.
+private generateOrders(name: string, bytes: long, customers: long) -> Result[unit, IoError]
+  val random = Random(4)
+  writeUntil(name, bytes, index ->
+    val customer = random.nextLong(customers + customers / 10) + 1
+    s"$index,$customer,item-${random.nextInt(100000)},${random.between(100, 100000)}\n")
+
+// Lines of 100 bytes that begin with 16 random digits in base 16, so that they come in no order.
+generateLines(name: string, bytes: long) -> Result[unit, IoError]
+  val random = Random(5)
+  val rest = "the rest of the line goes with its key and says nothing. ".repeat(2).slice(0, 82)
+  writeUntil(name, bytes, _ -> f"${random.nextLong()}%016x $rest\n")

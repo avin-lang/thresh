@@ -1,0 +1,65 @@
+module tests
+
+import avin.fs
+
+import answer.{Answer, EmptyRun, Run, ordered, together, unordered}
+import dev.avinlang.thresh.{Executor, Parallel, Sequential}
+import generate.{customersIn, generateAll, linesIn, ordersIn, salesIn, textIn}
+import pipeline
+import plain
+
+// The executors the jobs are checked under, the last with a shuffle that writes every record to disk.
+val executors: Vector[Executor] = [Sequential, Parallel(1), Parallel(4), Parallel(4).withMemory(0)]
+
+// Runs `body` on a directory holding the data of every job at a small size.
+withData(body: (string) -> unit)
+  val dir = fs.createTempDir("thresh-bench").ok.get
+  defer fs.removeDirAll(dir)
+  generateAll(dir, 200000).ok.get
+  body(dir)
+
+// Checks that `threshed` answers what `ordinary` does under every one of [executors], and that they
+// answer something.
+agree(ordinary: Result[Answer, Error], threshed: (using Executor) -> Result[Answer, Error])
+  val expected = ordinary.ok.get
+  assert(expected.records > 0, "the job made no records")
+  for executor in executors do assertEq(threshed(using executor).ok.get, expected)
+
+@test("the word count agrees with its ordinary program")
+wordCounts() = withData(dir -> agree(plain.wordCount(dir), pipeline.wordCount(dir)))
+
+@test("the sales totals agree with their ordinary program")
+salesTotals() = withData(dir -> agree(plain.salesByProduct(dir), pipeline.salesByProduct(dir)))
+
+@test("the join agrees with its ordinary program")
+joins() = withData(dir -> agree(plain.ordersByCustomer(dir), pipeline.ordersByCustomer(dir)))
+
+@test("the sort agrees with its ordinary program")
+sorts() = withData(dir -> agree(plain.sortedLines(dir), pipeline.sortedLines(dir)))
+
+@test("a size names the same data every time, and gives each job about that much")
+repeatable() = withData(first -> withData(second ->
+  for fileIn in [textIn, salesIn, customersIn, ordersIn, linesIn]
+    assertEq(fs.readText(fileIn(first)).ok.get, fs.readText(fileIn(second)).ok.get)
+  for fileIn in [textIn, salesIn, linesIn]
+    val size = fs.size(fileIn(first)).ok.get
+    assert(200000 <= size < 200200, s"$size bytes")))
+
+@test("the digest of an ordered run is the same however the run is cut, and tells orders apart")
+orderedRuns()
+  val records = ["a", "b", "c", "d"]
+  val whole = ordered(records.iterator()).answer
+  for cut in 0..records.length
+    val front = ordered(records.take(cut).iterator())
+    assertEq(front.followedBy(ordered(records.drop(cut).iterator())).answer, whole)
+  assert(ordered(["b", "a", "c", "d"].iterator()).answer != whole)
+  assertEq(ordered(Vector.empty[string]().iterator()), EmptyRun)
+
+@test("the digest of records in no order is the same in every order, and tells records apart")
+unorderedRecords()
+  assertEq(unordered(["a", "b"].iterator()), unordered(["b", "a"].iterator()))
+  assertEq(
+    together(unordered(["a"].iterator()), unordered(["b"].iterator())),
+    unordered(["a", "b"].iterator()),
+  )
+  assert(unordered(["a", "b"].iterator()) != unordered(["a", "c"].iterator()))

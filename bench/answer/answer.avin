@@ -1,0 +1,52 @@
+// What a job answers: how many records it made, and a digest of them, so that two programs doing the
+// same job can be compared by one line each.
+module answer
+
+// How many records a job made and a digest of what they hold.
+//
+// Two programs that make the same records answer the same, whatever threads they ran on.
+data Answer(records: long, digest: long) derives Eq
+
+impl Display for Answer
+  display(out: Writer, spec: FormatSpec) = out.writeField(s"$records records, digest $digest", spec)
+
+// The answer of `records` whose order means nothing: the sum of their hashes.
+unordered[T: Hash](records: Iterator[T]) -> Answer
+  var count: long = 0
+  var digest: long = 0
+  for record in records
+    count += 1
+    digest = digest +% record.hash()
+  Answer(count, digest)
+
+// The answer of two sets of records together, whose order means nothing.
+together(a: Answer, b: Answer) -> Answer = Answer(a.records + b.records, a.digest +% b.digest)
+
+// The number a run of records in order is read as a numeral in.
+private val Base: long = 6364136223846793005
+
+// A run of records in order: how many there are, the numeral their hashes write in base [Base], and
+// [Base] to the power of the count, which is what it takes to put another run after this one.
+data Run(records: long, digest: long, scale: long)
+
+// The run of no records.
+val EmptyRun = Run(0, 0, 1)
+
+impl Run
+  // This run followed by `next`. Runs may be joined in any grouping, so each may be read on its own.
+  followedBy(next: Run) -> Run =
+    Run(records + next.records, digest *% next.scale +% next.digest, scale *% next.scale)
+
+  // The answer of the records of the run, which another order of them would change.
+  answer -> Answer = Answer(records, digest)
+
+// The run `records` make in the order they come.
+ordered[T: Hash](records: Iterator[T]) -> Run
+  var count: long = 0
+  var digest: long = 0
+  var scale: long = 1
+  for record in records
+    count += 1
+    digest = digest *% Base +% record.hash()
+    scale = scale *% Base
+  Run(count, digest, scale)

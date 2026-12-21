@@ -1,0 +1,59 @@
+// The four jobs under thresh. Each runs on the executor it is given, on one thread or on many.
+module pipeline
+
+import answer.{Answer, EmptyRun, ordered, together, unordered}
+import dev.avinlang.csv.CsvRecord
+import dev.avinlang.thresh.{Executor, Spillable, csvFile, textFile}
+import generate.{customersIn, linesIn, ordersIn, salesIn, textIn}
+
+// How often each word of the text comes.
+wordCount(dir: string, using executor: Executor) -> Result[Answer, Error]
+  val counts = textFile(textIn(dir))?
+    .flatMap(line -> line.words)
+    .map(word -> (word, 1))
+    .reduceByKey((a, b) -> a + b)
+  Ok(unordered(counts.collect().iterator()))
+
+// The sales of one product in one region.
+private data Total(sales: int, quantity: long, cents: long) derives Spillable
+
+// `total` with the sale in `row` added.
+private addSale(total: Total, row: CsvRecord) -> Total =
+  Total(
+    total.sales + 1,
+    total.quantity + row("quantity").toLong(),
+    total.cents + row("cents").toLong(),
+  )
+
+// The sales in both `a` and `b`.
+private bothTotals(a: Total, b: Total) -> Total =
+  Total(a.sales + b.sales, a.quantity + b.quantity, a.cents + b.cents)
+
+// The number of sales, the quantity sold and the money taken for each product in each region.
+salesByProduct(dir: string, using executor: Executor) -> Result[Answer, Error]
+  val totals = csvFile(salesIn(dir))?
+    .map(row -> row.ok.get)
+    .map(row -> ((row("region"), row("product")), row))
+    .aggregateByKey(Total(0, 0, 0), addSale, bothTotals)
+    .mapValues(t -> (t.sales, t.quantity, t.cents))
+  Ok(unordered(totals.collect().iterator()))
+
+// Each order with the country of its customer, the orders of unknown customers left out.
+ordersByCustomer(dir: string, using executor: Executor) -> Result[Answer, Error]
+  val countries = textFile(customersIn(dir))?
+    .map(line -> line.split(','))
+    .map(fields -> (fields(0).toLong(), fields(1)))
+  val joined = textFile(ordersIn(dir))?
+    .map(line -> line.split(','))
+    .map(fields -> (fields(1).toLong(), fields(3).toLong()))
+    .join(countries)
+  Ok(joined.mapPartitions(part -> Iterator.single(unordered(part))).fold(Answer(0, 0), together))
+
+// The lines in order.
+sortedLines(dir: string, using executor: Executor) -> Result[Answer, Error]
+  val runs = textFile(linesIn(dir))?
+    .map(line -> (line, ()))
+    .sortByKey()
+    .keys
+    .mapPartitions(part -> Iterator.single(ordered(part)))
+  Ok(runs.fold(EmptyRun, (a, b) -> a.followedBy(b)).answer)

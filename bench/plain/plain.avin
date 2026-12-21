@@ -1,0 +1,54 @@
+// The four jobs as ordinary avin programs: loops over files and mutable collections, on one thread.
+module plain
+
+import avin.collections.mutable
+import avin.fs
+
+import answer.{Answer, ordered, unordered}
+import dev.avinlang.csv.CsvReader
+import generate.{customersIn, linesIn, ordersIn, salesIn, textIn}
+
+// How often each word of the text comes.
+wordCount(dir: string) -> Result[Answer, Error]
+  val counts = mutable.Map[string, int]()
+  for line in fs.lines(textIn(dir))?
+    for word in line?.words
+      counts(word) = counts.getOrElse(word, 0) + 1
+  Ok(unordered(counts.iterator()))
+
+// The sales of one product in one region so far.
+private class Total(var sales: int, var quantity: long, var cents: long)
+
+// The number of sales, the quantity sold and the money taken for each product in each region.
+salesByProduct(dir: string) -> Result[Answer, Error]
+  val totals = mutable.Map[(string, string), Total]()
+  val rows = CsvReader.fromReader(fs.open(salesIn(dir))?)
+  while rows.nextRecord()? is Some(row)
+    val total = totals.getOrElseUpdate((row("region"), row("product")), Total(0, 0, 0))
+    total.sales += 1
+    total.quantity += row("quantity").toLong()
+    total.cents += row("cents").toLong()
+  Ok(unordered(totals.iterator().map(((key, t)) -> (key, (t.sales, t.quantity, t.cents)))))
+
+// Each order with the country of its customer, the orders of unknown customers left out.
+ordersByCustomer(dir: string) -> Result[Answer, Error]
+  val countries = mutable.Map[long, string]()
+  for line in fs.lines(customersIn(dir))?
+    val fields = line?.split(',')
+    countries(fields(0).toLong()) = fields(1)
+  var records: long = 0
+  var digest: long = 0
+  for line in fs.lines(ordersIn(dir))?
+    val fields = line?.split(',')
+    val customer = fields(1).toLong()
+    if countries.get(customer) is Some(country)
+      records += 1
+      digest = digest +% (customer, (fields(3).toLong(), country)).hash()
+  Ok(Answer(records, digest))
+
+// The lines in order.
+sortedLines(dir: string) -> Result[Answer, Error]
+  val lines = Buffer[string]()
+  for line in fs.lines(linesIn(dir))? do lines.addOne(line?)
+  lines.sortInPlace()
+  Ok(ordered(lines.iterator()).answer)

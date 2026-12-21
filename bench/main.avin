@@ -1,0 +1,41 @@
+// Runs one job of the benchmark, or makes its data.
+//
+//   thresh-bench generate <dir> <bytes>
+//   thresh-bench plain <job> <dir>
+//   thresh-bench thresh <job> <dir>
+//
+// A job is `words`, `sales`, `join` or `sort`. Under `thresh` the environment variables
+// `THRESH_WORKERS` and `THRESH_MEMORY` choose how it runs.
+import answer.Answer
+import dev.avinlang.thresh.{Executor, chosenExecutor}
+import generate.generateAll
+import pipeline
+import plain
+
+main(args: Vector[string]) -> Result[unit, Error] = args match
+  ["generate", dir, bytes] -> generateAll(dir, bytes.toLong())
+  ["plain", job, dir] ->
+    println(runPlain(job, dir)?)
+    Ok(())
+  ["thresh", job, dir] ->
+    given executor: Executor = chosenExecutor()?
+    println(runPipeline(job, dir)?)
+    Ok(())
+  _ -> fail("usage: thresh-bench generate <dir> <bytes> | (plain | thresh) <job> <dir>")
+
+// The answer of the ordinary program for `job` over the data in `dir`.
+private runPlain(job: string, dir: string) -> Result[Answer, Error] = job match
+  "words" -> plain.wordCount(dir)
+  "sales" -> plain.salesByProduct(dir)
+  "join" -> plain.ordersByCustomer(dir)
+  "sort" -> plain.sortedLines(dir)
+  _ -> fail(s"there is no job $job")
+
+// The answer of the thresh program for `job` over the data in `dir`.
+private runPipeline(job: string, dir: string, using executor: Executor) -> Result[Answer, Error] =
+  job match
+    "words" -> pipeline.wordCount(dir)
+    "sales" -> pipeline.salesByProduct(dir)
+    "join" -> pipeline.ordersByCustomer(dir)
+    "sort" -> pipeline.sortedLines(dir)
+    _ -> fail(s"there is no job $job")

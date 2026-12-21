@@ -1,0 +1,11 @@
+package {
+  name = "thresh-bench"
+  version = "0.0.1"
+  avin = "0.0.81"
+  description = "The same four jobs as ordinary avin programs and under thresh"
+}
+
+dependencies {
+  thresh { path = ".." }
+  csv { git = "github.com/avin-lang/csv", version = "0.0.2" }
+}
