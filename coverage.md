@@ -18,6 +18,7 @@ the code exists; then the file and declaration. A feature thresh has no natural 
 | derivation | `Eq`, `Hash`, `Debug` for record types in examples and for plan nodes |
 | equality and memory | identity vs equality in `cache`; value types for small records |
 | unions | the plan as a union of step kinds, run by `match` |
+| deep pattern matching | the plan optimizer rewrites nested plan shapes: `Map(Map(src, f), g)` fuses into one step, `Filter` moves below `Map` where it can, a `ReduceByKey` over an already hash-partitioned input skips its shuffle; also extractors for parsing input lines, list/sequence patterns in tokenizing, comparison patterns in the partitioner |
 | refined variants | a task's life as a typed state machine (queued → running → done/failed) |
 | generics | `Dataset[T]`, `PairDataset[K, V]`, partitioners over `K` |
 | contextual parameters | `Hash[K]` and `Ordering[K]` supplied for keys; a default executor in scope |

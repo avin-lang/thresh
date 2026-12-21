@@ -25,7 +25,7 @@ enough to be printed and explained.
 
 | # | Stage | Contents |
 |---|---|---|
-| 1 | Plans and narrow steps | `Dataset[T]`; sources (`parallelize`, `textFile(s)`, CSV, SIFT); `map`, `filter`, `flatMap`, `mapPartitions`, `union`, `sample`; actions `collect`, `count`, `reduce`, `fold`, `take`, `foreach`, `save`; a sequential executor that defines the meaning every later executor must match |
+| 1 | Plans and narrow steps (and the optimizer: plan rewrites by deep pattern matching) | `Dataset[T]`; sources (`parallelize`, `textFile(s)`, CSV, SIFT); `map`, `filter`, `flatMap`, `mapPartitions`, `union`, `sample`; actions `collect`, `count`, `reduce`, `fold`, `take`, `foreach`, `save`; a sequential executor that defines the meaning every later executor must match |
 | 2 | The shuffle | key-value datasets; a hash partitioner and a range partitioner; `groupByKey`, `reduceByKey`, `aggregateByKey`, `sortByKey`, `distinct`, `join` (inner, left, right, full), `cogroup`; splitting the plan into stages at each shuffle |
 | 3 | Parallel execution | executors on lightweight threads and on actors; tasks; a failed task as an error value naming its stage and partition; retries; `cache`; the optional **trace** (each record's partition slot and reducer slot) that draws the shuffle figure |
 | 4 | Working with it | a REPL session with thresh ready (like `spark-shell`); a terminal progress line per stage; `explain()` printing the plan; metrics (time, records, shuffle bytes, skew per stage) |
@@ -48,5 +48,6 @@ Stated as contracts and tested as properties across executors:
 ## Open questions
 
 - Partitions of records held in memory only at first, or spilling to disk from stage 2?
-- `Dataset[T]` covariant (`Dataset[+T]`)? Likely yes, as Spark's `RDD` is not and suffers for it.
+- `Dataset[T]` covariant (`Dataset[+T]`)? Likely yes: a `Dataset[Dog]` should serve where a
+  `Dataset[Animal]` is wanted.
 - The row API: tuples and user records only, or also a schema'd row (SIFT schemas)?
