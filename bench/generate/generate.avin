@@ -97,4 +97,4 @@ private generateOrders(name: string, bytes: long, customers: long) -> Result[uni
 generateLines(name: string, bytes: long) -> Result[unit, IoError]
   val random = Random(5)
   val rest = "the rest of the line goes with its key and says nothing. ".repeat(2).slice(0, 82)
-  writeUntil(name, bytes, _ -> f"${random.nextLong()}%016x $rest\n")
+  writeUntil(name, bytes, _ -> f"${random.nextLong() >>> 1}%016x $rest\n")
