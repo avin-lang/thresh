@@ -1,0 +1,9 @@
+package {
+  name = "thresh"
+  version = "0.0.1"
+  avin = "0.0.80"
+  description = "A parallel data-processing engine: lazy typed pipelines over partitioned data, run in parallel with a shuffle by key"
+}
+
+dependencies {
+}
