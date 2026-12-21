@@ -5,11 +5,14 @@ module dev.avinlang.thresh
 // An executor decides when and where each partition runs, never what it computes: that is
 // [openPartition]'s. Every executor gives the answer [Sequential] gives.
 trait Executor
+  // The results of `task(0)` up to `task(count - 1)`, in that order, each task run once.
+  runTasks[R](count: int, task: (int) -> R) -> Vector[R]
+
   // `task` applied to each partition of `dataset`, the results in partition order.
-  runPartitions[T, R](dataset: Dataset[T], task: (Iterator[T]) -> R) -> Vector[R]
+  runPartitions[T, R](dataset: Dataset[T], task: (Iterator[T]) -> R) -> Vector[R] =
+    runTasks(partitionCount(dataset), index -> task(openPartition(dataset, index)))
 
 // The executor that runs one partition after another on the calling thread. It defines what a plan
 // means, and is the one an action uses when no other is given.
 object Sequential: Executor
-  override runPartitions[T, R](dataset: Dataset[T], task: (Iterator[T]) -> R) -> Vector[R] =
-    Vector.tabulate(partitionCount(dataset), index -> task(openPartition(dataset, index)))
+  override runTasks[R](count: int, task: (int) -> R) -> Vector[R] = Vector.tabulate(count, task)

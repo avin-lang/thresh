@@ -1,0 +1,186 @@
+module tests
+
+import avin.fs
+import avin.io.{AlreadyExists, IoError, IsADirectory, NotFound, PermissionDenied}
+
+import dev.avinlang.thresh.{
+  Dataset, DefaultSplitBytes, Mapped, Source, defaultPartitions, openPartition, parallelize,
+  partitionCount, textFile, textFiles,
+}
+
+// Checks that a file holding `text` is read as `lines` at every partition count from 1 to a few more
+// than the file has bytes, under every executor.
+readsAs(text: string, lines: Vector[string]) = withFile(text, file ->
+  for partitions in 1..text.utf8.length + 3
+    for executor in executors
+      assertEq(textFile(file, partitions).ok.get.collect(executor = executor), lines))
+
+@test("lines ended by a line feed are read once each, in order")
+lineFeeds() = readsAs("one\ntwo\nthree\n", ["one", "two", "three"])
+
+@test("a carriage return and line feed end one line, wherever a range falls between them")
+carriageReturns() = readsAs(
+  "one\r\ntwo\nthree\r\n\r\nfour\r\n",
+  ["one", "two", "three", "", "four"],
+)
+
+@test("a last line without a line end is read")
+unendedLastLine() = readsAs("one\ntwo", ["one", "two"])
+
+@test("an empty file has no lines")
+emptyFile() = readsAs("", [])
+
+@test("a line end alone is one empty line")
+oneEmptyLine() = readsAs("\n", [""])
+
+@test("empty lines are lines")
+emptyLines() = readsAs("\n\na\n\n", ["", "", "a", ""])
+
+@test("a line longer than several ranges is read whole, once")
+longLine() = readsAs(s"a\n${"x".repeat(40)}\nb\n", ["a", "x".repeat(40), "b"])
+
+@test("characters of several bytes are never split by a range")
+wideCharacters() = readsAs("žluť €\n漢字かな\r\n👩‍🚀🚀\né", ["žluť €", "漢字かな", "👩‍🚀🚀", "é"])
+
+@test("a carriage return inside a line is part of it")
+loneCarriageReturn() = readsAs("a\rb\nc\n", ["a\rb", "c"])
+
+@test("bytes that are not UTF-8 are read as U+FFFD")
+badBytes() = inTempDir(dir ->
+  val file = s"$dir/bad.txt"
+  fs.writeBytes(file, [byte(97), byte(255), byte(10), byte(98)]).ok.get
+  assertEq(textFile(file, 2).ok.get.collect(), ["a\u{FFFD}", "b"]))
+
+@test("law: random files read at any partition count give each line once, in order")
+randomFiles()
+  val g = Samples(41)
+  val pieces = ["", "a", "bc", "é", "漢", "🚀", " ", "word"]
+  for _ in 0..<60
+    val lines = Vector.tabulate(g.pick(8), _ ->
+      Vector.tabulate(g.pick(5), _ -> pieces(g.pick(pieces.length))).mkString(""))
+    val ends = lines.map(_ -> if g.pick(2) == 0 then "\n" else "\r\n")
+    readsAs(lines.zip(ends).map((line, end) -> line + end).mkString(""), lines)
+
+@test("law: every action over a file agrees with the same action over its lines in memory")
+actionsAgree() = withFile("5\n-3\n8\n\n13\n2\n", file ->
+  val lines = ["5", "-3", "8", "", "13", "2"]
+  for partitions in 1..12
+    for executor in executors
+      val fromFile = textFile(file, partitions).ok.get
+      val inMemory = parallelize(lines, partitions)
+      assertEq(fromFile.count(executor = executor), inMemory.count(executor = executor))
+      assertEq(
+        fromFile.fold("", (a, b) -> a + b, executor = executor),
+        inMemory.fold("", (a, b) -> a + b, executor = executor),
+      )
+      assertEq(
+        fromFile.reduceOption((a, b) -> a + b, executor = executor),
+        inMemory.reduceOption((a, b) -> a + b, executor = executor),
+      )
+      assertEq(fromFile.take(3, executor = executor), lines.take(3)))
+
+@test("a file has one partition for each 32 MiB or part of it")
+defaultCounts()
+  assertEq(defaultPartitions(0), 1)
+  assertEq(defaultPartitions(1), 1)
+  assertEq(defaultPartitions(DefaultSplitBytes), 1)
+  assertEq(defaultPartitions(DefaultSplitBytes + 1), 2)
+  assertEq(defaultPartitions(DefaultSplitBytes * 10), 10)
+  withFile("a\nb\n", file -> assertEq(partitionCount(textFile(file).ok.get), 1))
+
+@test("a file source is a source with a step that keeps the text")
+filePlan() = withFile("a\n", file ->
+  textFile(file, 3).ok.get match
+    Mapped(Source(3, _), _) -> ()
+    _ -> fail("not a source of three partitions with a step"))
+
+@test("a dataset of a file can be read more than once")
+readTwice() = withFile("a\nb\n", file ->
+  val lines = textFile(file, 2).ok.get
+  assertEq(lines.collect(), lines.collect()))
+
+@test("taking one line of each of many partitions does not run out of open files")
+manyPartitions() = withFile("line\n".repeat(5000), file ->
+  assertEq(textFile(file, 5000).ok.get.take(1), ["line"]))
+
+@test("a missing file is an error value")
+missingFile() = inTempDir(dir ->
+  assert(textFile(s"$dir/none.txt") is Err(IoError(NotFound, _, _)))
+  assert(textFile(s"$dir/none.txt", 4) is Err(IoError(NotFound, _, _))))
+
+@test("a directory is not a text file")
+directoryAsFile() = inTempDir(dir -> assert(textFile(dir) is Err(IoError(IsADirectory, _, _))))
+
+@test("a file that may not be read is an error value")
+unreadableFile() = withFile("secret\n", file ->
+  fs.setPermissions(file, 0o000).ok.get
+  assert(textFile(file) is Err(IoError(PermissionDenied, _, _))))
+
+@test("a file removed before the action traps, naming it", should_trap: "input.txt: no such file")
+removedFile() = withFile("a\n", file ->
+  val lines = textFile(file).ok.get
+  fs.remove(file).ok.get
+  _ = lines.collect())
+
+@test("a file cannot have no partitions", should_trap: "a file needs at least one partition, not 0")
+noPartitions() = withFile("a\n", file -> _ = textFile(file, 0))
+
+@test("a glob reads its files in the order of their names")
+globbed() = inTempDir(dir ->
+  fs.writeText(s"$dir/b.txt", "3\n4").ok.get
+  fs.writeText(s"$dir/a.txt", "1\n2\n").ok.get
+  fs.writeText(s"$dir/c.log", "no\n").ok.get
+  fs.writeText(s"$dir/empty.txt", "").ok.get
+  fs.createDir(s"$dir/sub.txt").ok.get
+  for partitions in 1..6
+    val lines = textFiles(s"$dir/*.txt", partitions).ok.get
+    assertEq(partitionCount(lines), 3 * partitions)
+    assertEq(lines.collect(), ["1", "2", "3", "4"])
+  assertEq(textFiles(s"$dir/*.txt").ok.get.collect(), ["1", "2", "3", "4"]))
+
+@test("a directory reads its own files, but not hidden ones or those below it")
+directoryOfFiles() = inTempDir(dir ->
+  fs.writeText(s"$dir/a", "1\n").ok.get
+  fs.writeText(s"$dir/.hidden", "no\n").ok.get
+  fs.createDir(s"$dir/below").ok.get
+  fs.writeText(s"$dir/below/c", "no\n").ok.get
+  assertEq(textFiles(dir).ok.get.collect(), ["1"]))
+
+@test("a glob or a directory with no file is an error value naming it")
+nothingFound() = inTempDir(dir ->
+  assert(textFiles(s"$dir/*.txt") is Err(IoError(NotFound, _, _)))
+  assert(textFiles(dir) is Err(IoError(NotFound, _, _)))
+  assert(textFiles(s"$dir/none") is Err(IoError(NotFound, _, _))))
+
+@test("one unreadable file among many is an error value")
+oneUnreadable() = inTempDir(dir ->
+  fs.writeText(s"$dir/a", "1\n").ok.get
+  fs.writeText(s"$dir/b", "2\n").ok.get
+  fs.setPermissions(s"$dir/b", 0o000).ok.get
+  assert(textFiles(dir) is Err(IoError(PermissionDenied, _, _))))
+
+@test("each partition is written to a file of its own")
+savedParts() = inTempDir(dir ->
+  for (executor, k) in executors.zipWithIndex
+    val out = s"$dir/out$k"
+    parallelize([1, 2, 3], 4).saveAsTextFile(out, executor = executor).ok.get
+    assertEq(fs.listDir(out).ok.get, ["part-00000", "part-00001", "part-00002", "part-00003"])
+    assertEq(fs.readText(s"$out/part-00000").ok.get, "")
+    assertEq(fs.readText(s"$out/part-00003").ok.get, "3\n"))
+
+@test("law: a saved dataset reads back as it was")
+savedAndRead() = inTempDir(dir ->
+  val lines = ["one", "", "tři", "漢字", "", "last"]
+  for partitions in 1..9
+    val out = s"$dir/out$partitions"
+    parallelize(lines, partitions).saveAsTextFile(out).ok.get
+    assertEq(textFiles(out, partitions).ok.get.collect(), lines))
+
+@test("a directory already there is not written into")
+savedOver() = inTempDir(dir ->
+  assert(parallelize([1], 1).saveAsTextFile(dir) is Err(IoError(AlreadyExists, _, _)))
+  assert(fs.listDir(dir).ok.get.isEmpty))
+
+@test("a directory that cannot be made is an error value")
+savedNowhere() = inTempDir(dir ->
+  assert(parallelize([1], 1).saveAsTextFile(s"$dir/no/out") is Err(IoError(NotFound, _, _))))

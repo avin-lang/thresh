@@ -1,0 +1,92 @@
+// Datasets of records read from files of comma-separated values.
+module dev.avinlang.thresh
+
+import avin.fs
+import avin.io.IoError
+import dev.avinlang.csv as csv
+import dev.avinlang.csv.{CsvError, CsvHeader, CsvRecord}
+
+// A row of a CSV file that is not a record. `offset` is where in `file` the row's line starts, in
+// bytes, which a partition knows without reading the lines before its own.
+data BadRow
+  // The row breaks the rules of CSV, at `column` of its line.
+  Malformed(file: string, offset: long, problem: string, column: long)
+  // The row has `found` fields where the header names `expected`.
+  Ragged(file: string, offset: long, found: int, expected: int)
+
+impl Error for BadRow
+  message -> string = self match
+    Malformed(file, offset, problem, column) ->
+      s"$file, the row at byte $offset: $problem at column $column"
+    Ragged(file, offset, found, expected) ->
+      s"$file, the row at byte $offset: found $found fields where the header names $expected"
+
+// The rows of the CSV file `name` as records whose fields are found by the names in its first row,
+// split into partitions as [textFile] splits lines.
+//
+// A bad row is a record of the dataset, an `Err` in its place, so the program chooses whether to
+// drop bad rows, count them or stop. The `Err` of the call itself is a file that cannot be read or a
+// header that is not CSV.
+//
+// **A row is one line.** A range of bytes cannot tell a line end inside a quoted field from one that
+// ends a row, so a field that holds one makes its lines [BadRow]s.
+csvFile(name: string, delimiter: char = ',') -> Result[
+  Dataset[Result[CsvRecord, BadRow]],
+  IoError | CsvError,
+] =
+  recordsOf(name, splitFile(name, defaultPartitions)?, delimiter)
+
+// The rows of the CSV file `name`, as the other form reads them, in exactly `partitions` partitions.
+csvFile(
+    name: string,
+    partitions: int,
+    delimiter: char = ',',
+) -> Result[Dataset[Result[CsvRecord, BadRow]], IoError | CsvError]
+  requireSplits(partitions)
+  recordsOf(name, splitFile(name, _ -> partitions)?, delimiter)
+
+// The rows in `splits` of the file `name` under the header its first row gives.
+private recordsOf(
+    name: string,
+    splits: Vector[Split],
+    delimiter: char,
+) -> Result[Dataset[Result[CsvRecord, BadRow]], IoError | CsvError]
+  val first = firstRow(name)?
+  val names = csv.parse(first.text, delimiter)?.headOption.getOrElse([])
+  val header = CsvHeader(names)
+  Ok(
+    linesOf(splits).filter(line -> line.offset > first.offset).flatMap(
+      line -> rowsOf(name, line, header, delimiter)
+    )
+  )
+
+// The first line of the file `name` that is not blank; an empty line where there is none.
+private firstRow(name: string) -> Result[Line, IoError]
+  val file = fs.open(name)?
+  defer file.close()
+  loop
+    val offset = file.position()?
+    file.readLine()? match
+      Some("") -> ()
+      Some(text) -> return Ok(Line(offset, text))
+      None -> return Ok(Line(offset, ""))
+
+// The records `line` holds: none for a blank line, otherwise one.
+private rowsOf(
+    file: string,
+    line: Line,
+    header: CsvHeader,
+    delimiter: char,
+) -> Vector[Result[CsvRecord, BadRow]] = csv.parse(line.text, delimiter) match
+  Ok(rows) -> rows.map(fields -> recordOf(file, line, header, fields))
+  Err(CsvError(problem, _, column)) -> [Err(Malformed(file, line.offset, problem, column))]
+
+// `fields` as a record under `header`, which must name as many.
+private recordOf(
+    file: string,
+    line: Line,
+    header: CsvHeader,
+    fields: Vector[string],
+) -> Result[CsvRecord, BadRow] =
+  if fields.length == header.size then Ok(CsvRecord(header, fields))
+  else Err(Ragged(file, line.offset, fields.length, header.size))

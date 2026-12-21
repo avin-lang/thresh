@@ -1,6 +1,7 @@
 module tests
 
-import dev.avinlang.thresh.{Dataset, Executor, Sequential, openPartition, partitionCount}
+import avin.fs
+import dev.avinlang.thresh.{Executor, Sequential}
 
 // Counts the calls a step makes, to show when a plan runs.
 class Calls(var count: int)
@@ -12,9 +13,8 @@ class Calls(var count: int)
 // An executor that runs the last partition first, to show that the order partitions run in never
 // changes an answer.
 object Backwards: Executor
-  override runPartitions[T, R](dataset: Dataset[T], task: (Iterator[T]) -> R) -> Vector[R] =
-    val last = partitionCount(dataset) - 1
-    Vector.tabulate(partitionCount(dataset), k -> task(openPartition(dataset, last - k))).reverse
+  override runTasks[R](count: int, task: (int) -> R) -> Vector[R] =
+    Vector.tabulate(count, k -> task(count - 1 - k)).reverse
 
 // The executors every law is checked under.
 val executors: Vector[Executor] = [Sequential, Backwards]
@@ -31,3 +31,15 @@ class Samples(var state: long)
 
   // Up to `max` integers between -50 and 49.
   ints(max: int) -> Vector[int] = Vector.tabulate(pick(max + 1), _ -> pick(100) - 50)
+
+// Calls `body` with the path of a new directory, and removes the directory after it.
+inTempDir(body: (string) -> unit)
+  val dir = fs.tempDir("thresh").ok.get
+  defer dir.close()
+  body(dir.path)
+
+// Calls `body` with the path of a new file that holds `text`.
+withFile(text: string, body: (string) -> unit) = inTempDir(dir ->
+  val file = s"$dir/input.txt"
+  fs.writeText(file, text).ok.get
+  body(file))

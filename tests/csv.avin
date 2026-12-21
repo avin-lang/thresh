@@ -1,0 +1,63 @@
+module tests
+
+import avin.fs
+import avin.io.{IoError, NotFound}
+import dev.avinlang.csv.{CsvError, CsvRecord}
+import dev.avinlang.thresh.{BadRow, Malformed, Ragged, csvFile, partitionCount}
+
+// The fields of each row, or the bad row's message.
+private shown(row: Result[CsvRecord, BadRow]) -> string = row match
+  Ok(record) -> record.fields.mkString("|")
+  Err(bad) -> bad.message
+
+@test("the rows of a CSV file are records at every partition count")
+csvRecords() = withFile("name,born\r\nAda,1815\n\"Hopper, G\",1906\n\nŽižka,\"1\"\"360\"", file ->
+  for partitions in 1..60
+    for executor in executors
+      val rows = csvFile(file, partitions).ok.get.collect(executor = executor)
+      assertEq(rows.map(shown), ["Ada|1815", "Hopper, G|1906", "Žižka|1\"360"])
+      assertEq(rows.map(row -> row.ok.get("name")), ["Ada", "Hopper, G", "Žižka"]))
+
+@test("the header is the first row that is not blank")
+blankBeforeHeader() = withFile("\n\r\na,b\n1,2\n", file ->
+  for partitions in 1..15
+    assertEq(csvFile(file, partitions).ok.get.collect().map(shown), ["1|2"]))
+
+@test("a file with no rows has no records")
+csvEmpty() = for text in ["", "\n\n", "a,b", "a,b\n"] do
+  withFile(text, file -> assert(csvFile(file, 3).ok.get.collect().isEmpty))
+
+@test("another delimiter separates the fields")
+csvDelimiter() = withFile("a\tb\n1,5\t2\n", file ->
+  assertEq(csvFile(file, delimiter = '\t').ok.get.collect().map(shown), ["1,5|2"])
+  assertEq(csvFile(file, 2, '\t').ok.get.collect().map(shown), ["1,5|2"]))
+
+@test("a bad row is an error value in its place, and the rows after it are read")
+csvBadRows() = withFile("a,b\n1,2\n3\n4,x\"y\n5,6\n", file ->
+  for partitions in 1..24
+    val rows = csvFile(file, partitions).ok.get.collect()
+    assertEq(rows.map(row -> row.isOk), [true, false, false, true])
+    assert(rows(1) is Err(Ragged(_, 8, 1, 2)))
+    assert(rows(2) is Err(Malformed(_, 10, _, 4)))
+    assertEq(shown(rows(1)), s"$file, the row at byte 8: found 1 fields where the header names 2"))
+
+@test("a line end inside a quoted field makes bad rows, not a joined one")
+csvLineEndInField() = withFile("a,b\n1,\"x\ny\"\n", file ->
+  for partitions in 1..14
+    assertEq(csvFile(file, partitions).ok.get.collect().map(row -> row.isOk), [false, false]))
+
+@test("a missing file and a bad header are told apart by type")
+csvErrors() = inTempDir(dir ->
+  fs.writeText(s"$dir/bad.csv", "a,\"b\n1,2\n").ok.get
+  val outcomes = [csvFile(s"$dir/none.csv"), csvFile(s"$dir/bad.csv")].map(outcome -> outcome match
+    Err(IoError(NotFound, _, _)) -> "missing"
+    Err(_: IoError) -> "unreadable"
+    Err(_: CsvError) -> "bad header"
+    Ok(_) -> "read")
+  assertEq(outcomes, ["missing", "bad header"]))
+
+@test(
+    "a CSV file cannot have no partitions",
+    should_trap: "a file needs at least one partition, not -1",
+)
+csvNoPartitions() = withFile("a\n", file -> _ = csvFile(file, -1))

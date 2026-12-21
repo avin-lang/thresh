@@ -1,0 +1,165 @@
+// Datasets read from files and written to them, a partition at a time, never a whole file at once.
+module dev.avinlang.thresh
+
+import avin.fs
+import avin.io.{Close, IoError, NotFound}
+
+// How many bytes of a file a partition covers when the program does not say how many partitions it
+// wants: 32 MiB.
+val DefaultSplitBytes: long = 33554432
+
+// How many partitions a file of `bytes` bytes is given by default: one for every
+// [DefaultSplitBytes] or part of it, and one for an empty file.
+defaultPartitions(bytes: long) -> int
+  require(bytes >= 0, s"a file cannot hold $bytes bytes")
+  if bytes == 0 then 1 else int((bytes - 1) / DefaultSplitBytes + 1)
+
+// The lines of the file `name`, without their line ends, in about 32 MiB of the file a partition.
+//
+// The file is split into ranges of bytes. A line belongs to the range its first byte is in, so each
+// line is read exactly once, whole, wherever the ranges fall. `\n` and `\r\n` both end a line, and
+// the last line needs no end. Bytes that are not UTF-8 are read as U+FFFD.
+//
+// A file that is missing, a directory, or not readable is the `Err`. A file that can no longer be
+// read when an action comes to it traps, naming the file.
+textFile(name: string) -> Result[Dataset[string], IoError] =
+  splitFile(name, defaultPartitions).map(textOf)
+
+// The lines of the file `name`, as [textFile] reads them, in exactly `partitions` partitions. Some are
+// empty where the file has fewer lines than that.
+textFile(name: string, partitions: int) -> Result[Dataset[string], IoError]
+  requireSplits(partitions)
+  splitFile(name, _ -> partitions).map(textOf)
+
+// The lines of many files, one file after another in the order of their names, each split as
+// [textFile] splits it.
+//
+// `pattern` is a directory, whose files are read except those whose names begin with `.`, or a glob
+// such as `logs/**/*.txt`. Files are what counts: a directory a glob finds is passed over. Finding no
+// file is an `Err` of kind `NotFound`, and so is the first file that cannot be read.
+textFiles(pattern: string) -> Result[Dataset[string], IoError] =
+  splitFiles(pattern, defaultPartitions).map(textOf)
+
+// The lines of many files, as [textFiles] reads them, each file in exactly `partitionsPerFile`
+// partitions.
+textFiles(pattern: string, partitionsPerFile: int) -> Result[Dataset[string], IoError]
+  requireSplits(partitionsPerFile)
+  splitFiles(pattern, _ -> partitionsPerFile).map(textOf)
+
+impl[T: Display] Dataset[T]
+  // Writes each record as a line of text, partition `i` to the file `part-i` (`part-00000`, …) of the
+  // new directory `dir`, as the partition is read.
+  //
+  // The `Err` is that `dir` already exists, that it cannot be made, or the first partition's that
+  // could not be written; the files of the other partitions are then left in place. A record whose
+  // text holds a line end reads back as more than one line.
+  saveAsTextFile(dir: string, using executor: Executor = Sequential) -> Result[unit, IoError]
+    fs.createDir(dir)?
+    val written = executor.runTasks(partitionCount(self), index ->
+      writeRecords(f"$dir/part-${index}%05d", openPartition(self, index)))
+    written.find(outcome -> outcome.isErr).getOrElse(Ok(()))
+
+// Writes each of `records` to the new file `name`, a line each.
+private writeRecords[T: Display](name: string, records: Iterator[T]) -> Result[unit, IoError]
+  val file = fs.create(name)?
+  defer file.close()
+  for record in records do file.writeText(s"$record\n")?
+  file.close()
+
+// The bytes of `file` from `start` up to but not including `end`.
+private data Split(file: string, start: long, end: long)
+
+// A line and the offset in its file of its first byte.
+private data Line(offset: long, text: string)
+
+// Traps unless a file may be split into `partitions`.
+private requireSplits(partitions: int) =
+  require(partitions > 0, s"a file needs at least one partition, not $partitions")
+
+// The file `name` cut into as many splits as `partitionsFor` says for its size. The file is opened, so
+// one that cannot be read is found here.
+private splitFile(name: string, partitionsFor: (long) -> int) -> Result[Vector[Split], IoError]
+  val file = fs.open(name)?
+  defer file.close()
+  val size = file.size()?
+  val count = partitionsFor(size)
+  Ok(
+    Vector.tabulate(
+      count,
+      index -> Split(name, cut(size, index, count), cut(size, index + 1, count)),
+    )
+  )
+
+// Where the `index`th of `count` nearly equal ranges of `size` bytes starts.
+private cut(size: long, index: int, count: int) -> long =
+  size / long(count) * long(index) + size % long(count) * long(index) / long(count)
+
+// The splits of every file `pattern` names, in the order of the files' names.
+private splitFiles(pattern: string, partitionsFor: (long) -> int) -> Result[Vector[Split], IoError]
+  val names = filesOf(pattern)?
+  if names.isEmpty then return Err(IoError(NotFound, "read", pattern))
+  var splits: Vector[Split] = []
+  for name in names do splits = splits ++ splitFile(name, partitionsFor)?
+  Ok(splits)
+
+// The files in the directory `pattern`, or those the glob `pattern` finds.
+private filesOf(pattern: string) -> Result[Vector[string], IoError]
+  if !fs.isDir(pattern) then return Ok(fs.glob(pattern).filter(fs.isFile))
+  val names = fs.listDir(pattern)?.filter(name -> !name.startsWith("."))
+  Ok(names.map(name -> s"$pattern/$name").filter(fs.isFile))
+
+// The text of the lines of `splits`, a partition for each split.
+private textOf(splits: Vector[Split]) -> Dataset[string] = linesOf(splits).map(line -> line.text)
+
+// The lines of `splits`, a partition for each split.
+private linesOf(splits: Vector[Split]) -> Dataset[Line] =
+  Source(splits.length, index -> SplitLines(splits(index)))
+
+// Reads the lines that start inside `split`, one at a time. The file is opened when the first line is
+// asked for and closed after the last.
+private class SplitLines(val split: Split): Iterator[Line], Close
+  private var file: Option[fs.File] = None
+  private var ahead: Option[Line] = None
+  private var finished = false
+
+  override hasNext() -> bool
+    if ahead.isEmpty && !finished then ahead = read()
+    ahead.isDefined
+
+  override next() -> Line
+    if !hasNext() then fail("no line is left in the split")
+    val line = ahead.get
+    ahead = None
+    line
+
+  override close() -> Result[unit, IoError]
+    finished = true
+    file match
+      Some(open) -> open.close()
+      None -> Ok(())
+
+  // The next line that starts inside the split; the first failure to read is a trap.
+  private read() -> Option[Line] = readLine() match
+    Ok(Some(line)) -> Some(line)
+    Ok(None) ->
+      _ = close()
+      None
+    Err(error) -> fail(error.message)
+
+  private readLine() -> Result[Option[Line], IoError]
+    val source = opened()?
+    val offset = source.position()?
+    if offset >= split.end then return Ok(None)
+    Ok(source.readLine()?.map(text -> Line(offset, text)))
+
+  // The file, standing at the first line that starts inside the split.
+  private opened() -> Result[fs.File, IoError]
+    if file is Some(open) then return Ok(open)
+    val source = fs.open(split.file)?
+    file = Some(source)
+    if split.start > 0
+      // Reading on from the byte before the split passes the line that byte belongs to, and only its
+      // line end where the split starts a line.
+      source.seek(split.start - 1)?
+      _ = source.readLine()?
+    Ok(source)
