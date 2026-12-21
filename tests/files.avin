@@ -7,7 +7,7 @@ import avin.process.{pid, residentBytes}
 import avin.threads.Atomic
 
 import dev.avinlang.thresh.{
-  Dataset, DefaultSplitBytes, Mapped, Sequential, Source, defaultPartitions, finalStage,
+  Dataset, DefaultSplitBytes, Mapped, Sequential, Source, SpillSpace, defaultPartitions, finalStage,
   parallelize, partitionCount, textFile, textFiles,
 }
 
@@ -117,7 +117,7 @@ manyBlocks()
 halfRead() = withFile("one\ntwo\n".repeat(2000), file ->
   val lines = textFile(file, 40).ok.get
   val before = fs.listDir("/dev/fd").ok.get.length
-  val stage = finalStage(lines, executor = Sequential)
+  val stage = finalStage(lines, executor = Sequential, space = SpillSpace(Sequential.memory))
   val streams = Vector.tabulate(40, stage.open)
   val firsts = streams.map(part -> part.next())
   assertEq(fs.listDir("/dev/fd").ok.get.length, before)

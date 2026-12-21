@@ -37,9 +37,14 @@ object Backwards: Executor
   override runTasks[R: Sendable](count: int, @sendable task: (int) -> R) -> Vector[R] =
     Vector.tabulate(count, k -> task(count - 1 - k)).reverse
 
-// The executors every law is checked under: in order, backwards, and in parallel with one worker, with
-// fewer workers than most plans have partitions, and with more workers than any has.
-val executors: Vector[Executor] = [Sequential, Backwards, Parallel(1), Parallel(2), Parallel(16)]
+// The executors that run the tasks: in order, backwards, and in parallel with one worker, with fewer
+// workers than most plans have partitions, and with more workers than any has.
+val runners: Vector[Executor] = [Sequential, Backwards, Parallel(1), Parallel(2), Parallel(16)]
+
+// The executors every law is checked under: each of [runners] with the default memory budget, which
+// no test's shuffle fills, and with a budget of nothing, which writes every record a shuffle sends to
+// disk.
+val executors: Vector[Executor] = runners ++ runners.map(runner -> runner.withMemory(0))
 
 // Runs `body` once under each of [executors], given to every action in it.
 underEveryExecutor(body: (using Executor) -> unit) =

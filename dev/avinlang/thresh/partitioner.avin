@@ -46,12 +46,8 @@ class RangePartitioner[K: Ord](val partitions: int, bounds: Vector[K]): Partitio
 // Up to `partitions - 1` keys of `sample` that divide it into `partitions` runs of nearly equal
 // length, in ascending order: the bounds of a [RangePartitioner]. A key that would be a bound twice is
 // one bound, since equal keys cannot be divided.
-rangeBounds[K: Ord](sample: Vector[K], partitions: int) -> Vector[K]
-  val keys = sample.sorted
-  val ends = (1..<partitions).toVector.map(
-    run -> int(long(keys.length) * long(run) / long(partitions))
-  )
-  ends.filter(end -> end > 0).map(end -> keys(end - 1)).distinct
+rangeBounds[K: Ord](sample: Vector[K], partitions: int) -> Vector[K] =
+  weightedBounds(sample.map(key -> Weighted(key, 1)), partitions)
 
 // Traps unless a dataset may have `partitions` partitions.
 private requirePartitions(partitions: int) =

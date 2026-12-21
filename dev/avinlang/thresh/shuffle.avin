@@ -13,35 +13,123 @@ trait ShuffleOutput[R]: Sendable
   // Every record of output partition `partition`, block after block.
   records(partition: int) -> Iterator[R] = blocks(partition).flatMap(block -> block)
 
-// `records` divided into a block for each output partition of `partitioner`, in the order they came.
-private blocksOf[R, K](
-    records: Iterator[R],
-    partitioner: Partitioner[K],
-    keyOf: (R) -> K,
-) -> Vector[Vector[R]]
-  val blocks = Vector.tabulate(partitioner.partitions, _ -> Buffer[R]())
-  for record in records do blocks(partitioner.indexOf(keyOf(record))).addOne(record)
-  blocks.map(block -> block.toVector)
-
-// A shuffle's output held in memory, the blocks of each map task in turn.
-private class MemoryOutput[R](tasks: Vector[Vector[Vector[R]]]): ShuffleOutput[R]
-  override blocks(partition: int) -> Iterator[Iterator[R]] =
-    tasks.iterator().map(blocks -> blocks(partition).iterator())
-
 // Runs `input` as a map stage, one task for each of its partitions, sending every record to the
 // output partition `partitioner` names for its key.
-shuffle[R: Sendable, K: Sendable](
+//
+// The tasks hold their blocks as the bytes [Spillable] writes, and share the budget of `space`: a task
+// that would take the shuffle past it appends its blocks to its spill file and empties them.
+shuffle[R: Spillable, K: Sendable](
     input: Stage[R],
     partitioner: Partitioner[K],
     @sendable keyOf: (R) -> K,
     using executor: Executor,
-) -> ShuffleOutput[R] =
-  MemoryOutput(
+    space: SpillSpace,
+) -> ShuffleOutput[R]
+  val memory = SharedMemory(space.budget.bytes)
+  TaskOutputs[R](
     executor.runTasks(
       input.partitions,
-      index -> blocksOf(input.open(index), partitioner, keyOf),
+      index -> writeBlocks(input.open(index), partitioner, keyOf, memory, space),
     )
   )
+
+// `records` divided into a block for each output partition of `partitioner`, in the order they came.
+private writeBlocks[R: Spillable, K](
+    records: Iterator[R],
+    partitioner: Partitioner[K],
+    keyOf: (R) -> K,
+    memory: SharedMemory,
+    space: SpillSpace,
+) -> TaskBlocks
+  val blocks = BlockWriter[R](partitioner.partitions, memory, space)
+  for record in records do blocks.add(partitioner.indexOf(keyOf(record)), record)
+  blocks.finish()
+
+// How many bytes a task holds before it counts them against the shared budget. Counting in steps
+// keeps the tasks from contending for the count on every record.
+private val CountEvery: long = 65536
+
+// The blocks one map task writes, one for each output partition, as encoded records.
+//
+// While the shuffle has memory to spare the blocks are held. When one more record would take the
+// shuffle past its budget, and the task holds at least the budget's least spill, every block is
+// appended to the task's spill file as a segment and emptied. A block's records are its segments in
+// the order they were written, then what is held, so they keep the order they came in.
+private class BlockWriter[R: Spillable](
+    partitions: int,
+    private val memory: SharedMemory,
+    private val space: SpillSpace,
+)
+  private val blocks = Vector.tabulate(partitions, _ -> RecordWriter())
+  private val heldRecords = Array.fill(partitions, long(0))
+  private val spilled = Vector.tabulate(partitions, _ -> Buffer[Segment]())
+  private var file: Option[SpillFile] = None
+  private var held: long = 0
+  private var counted: long = 0
+  private var uncounted: long = 0
+
+  // Adds `record` to the block of output partition `partition`.
+  add(partition: int, record: R)
+    val block = blocks(partition)
+    val before = block.length
+    record.writeTo(block)
+    heldRecords(partition) = heldRecords(partition) + 1
+    held += 1
+    uncounted += long(block.length - before)
+    if uncounted >= CountEvery
+      memory.hold(uncounted)
+      counted += uncounted
+      uncounted = 0
+    if memory.wouldPass(uncounted) && counted + uncounted >= memory.leastSpill then spill()
+
+  // What the task leaves for the output partitions. What it still holds stays in memory if the
+  // shuffle's budget has room for it, and goes to the spill file if not.
+  finish() -> TaskBlocks
+    if memory.wouldPass(uncounted) then spill() else memory.hold(uncounted)
+    file.foreach(spills -> spills.close())
+    TaskBlocks(
+      file.map(spills -> spills.path).getOrElse(""),
+      spilled.map(segments -> segments.toVector),
+      Vector.tabulate(partitions, index -> HeldBlock(blocks(index).toArraySeq(), heldRecords(index))),
+    )
+
+  // Appends every block that holds a record to the spill file, and empties it.
+  private spill()
+    if held == 0 then return
+    val spills = file.getOrElse(SpillFile(space.newFile()))
+    file = Some(spills)
+    for index in 0..<partitions if heldRecords(index) > 0
+      val block = blocks(index)
+      val start = spills.position
+      spills.append(block.toArray())
+      spilled(index).addOne(Segment(start, long(block.length), heldRecords(index)))
+      block.clear()
+      heldRecords(index) = 0
+    memory.free(counted)
+    held = 0
+    counted = 0
+    uncounted = 0
+
+// The encoded records of a block that stayed in memory, and how many there are.
+private data HeldBlock(bytes: ArraySeq[byte], records: long)
+
+// What one map task left for the output partitions: for each, the segments of the task's spill file
+// in the order they were written, then the block still held in memory. `file` is empty where the task
+// never spilled.
+private data TaskBlocks(file: string, spilled: Vector[Vector[Segment]], held: Vector[HeldBlock])
+
+impl TaskBlocks
+  // The records the task sent to output partition `partition`, in the order it sent them.
+  records[R: Spillable](partition: int) -> Iterator[R]
+    val segments = spilled(partition)
+    val count = segments.map(segment -> segment.records).sum + held(partition).records
+    val chunks = segments.iterator().flatMap(segment -> segmentChunks(file, segment))
+    Decoded[R](RecordReader(chunks ++ Iterator.single(held(partition).bytes.toArray())), count)
+
+// A shuffle's output: what each of its map tasks left, in the order of the tasks.
+private class TaskOutputs[R: Spillable](tasks: Vector[TaskBlocks]): ShuffleOutput[R]
+  override blocks(partition: int) -> Iterator[Iterator[R]] =
+    tasks.iterator().map(task -> task.records[R](partition))
 
 // The key of a key-value record.
 private keyOf[K, V](record: (K, V)) -> K = record.0
@@ -51,13 +139,14 @@ private keyOf[K, V](record: (K, V)) -> K = record.0
 // Each map task combines its own values first, starting a key with `first` and adding to it with
 // `add`, so one total for each of its keys crosses the shuffle; `merge` then combines the totals of
 // different tasks, in the order of the tasks.
-private combineStage[K: Sendable, V: Sendable, A: Sendable](
+private combineStage[K: Spillable, V: Sendable, A: Spillable](
     input: Stage[(K, V)],
     partitions: int,
     @sendable first: (V) -> A,
     @sendable add: (A, V) -> A,
     @sendable merge: (A, A) -> A,
     using executor: Executor,
+    space: SpillSpace,
 ) -> Stage[(K, A)]
   val totals = input.through(part -> combine(part, first, add))
   val output = shuffle(totals, HashPartitioner[K](partitions), keyOf)
@@ -78,10 +167,11 @@ private combine[K, V, A](
   totals.iterator()
 
 // The stage after a shuffle that gathers the values of each key.
-private groupStage[K: Sendable, V: Sendable](
+private groupStage[K: Spillable, V: Spillable](
     input: Stage[(K, V)],
     partitions: int,
     using executor: Executor,
+    space: SpillSpace,
 ) -> Stage[(K, Vector[V])]
   val output = shuffle(input, HashPartitioner[K](partitions), keyOf)
   Stage(partitions, index ->
@@ -91,11 +181,12 @@ private groupStage[K: Sendable, V: Sendable](
 
 // The stage after two shuffles that gathers the values each side holds for each key. Both shuffles
 // divide keys alike, so partition `index` of one meets partition `index` of the other.
-private cogroupStage[K: Sendable, V: Sendable, W: Sendable](
+private cogroupStage[K: Spillable, V: Spillable, W: Spillable](
     left: Stage[(K, V)],
     right: Stage[(K, W)],
     partitions: int,
     using executor: Executor,
+    space: SpillSpace,
 ) -> Stage[(K, (Vector[V], Vector[W]))]
   val partitioner = HashPartitioner[K](partitions)
   val lefts = shuffle(left, partitioner, keyOf)
@@ -110,10 +201,11 @@ private cogroupStage[K: Sendable, V: Sendable, W: Sendable](
 
 // The stage after a shuffle that keeps one of each set of equal records. Each map task drops its own
 // repeats before the shuffle.
-private distinctStage[T: Sendable](
+private distinctStage[T: Spillable](
     input: Stage[T],
     partitions: int,
     using executor: Executor,
+    space: SpillSpace,
 ) -> Stage[T]
   val firsts = input.through(part -> part.distinctBy(record -> record))
   val output = shuffle(firsts, HashPartitioner[T](partitions), record -> record)
@@ -122,30 +214,191 @@ private distinctStage[T: Sendable](
 // The stage after a shuffle that puts every record in key order, across the partitions as well as
 // inside them.
 //
-// The tasks first sort their own partitions. The sorted runs give the sample of keys that decides the
-// output's ranges, so the input is read once; they are then divided by range, and each output
-// partition merges its blocks.
-private sortStage[K: Ord & Sendable, V: Sendable](
+// The tasks first sort their own partitions into runs, sampling keys from each run. The samples
+// decide the output's ranges, so the input is read once; each task's runs, merged, are then divided
+// by range, and each output partition merges its blocks.
+private sortStage[K: Ord & Spillable, V: Spillable](
     input: Stage[(K, V)],
     partitions: int,
     using executor: Executor,
+    space: SpillSpace,
 ) -> Stage[(K, V)]
-  val runs = executor.runTasks(input.partitions, index -> input.open(index).toVector.sortBy(keyOf))
-  val bounds = rangeBounds(sampleKeys(runs, partitions), partitions)
-  val sorted = Stage(runs.length, index -> runs(index).iterator())
+  val memory = SharedMemory(space.budget.bytes)
+  val wanted = samplesPerRun(input.partitions, partitions)
+  val runs = executor.runTasks(input.partitions, index ->
+    val writer = RunWriter[K, V](memory, space, wanted)
+    for record in input.open(index) do writer.add(record)
+    writer.finish())
+  val bounds = weightedBounds(runs.flatMap(run -> run.sample), partitions)
+  val sorted = Stage(runs.length, index -> runs(index).merged())
   val output = shuffle(sorted, RangePartitioner(partitions, bounds), keyOf)
   Stage(partitions, index -> mergeByKey(output.blocks(index)))
 
 // How many keys a sort samples for each partition of its input or its output, whichever has more.
 private val SamplesPerPartition = 100
 
-// Keys taken from the sorted `runs` at one even step, so that a run gives keys from its whole range
-// and a longer run gives more of them.
-private sampleKeys[K, V](runs: Vector[Vector[(K, V)]], partitions: int) -> Vector[K]
-  val records = runs.map(run -> long(run.length)).sum
-  val wanted = long(SamplesPerPartition) * long(max(partitions, runs.length))
-  val step = int(max(records / wanted, long(1)))
-  runs.flatMap(run -> (step / 2..<run.length by step).toVector.map(index -> run(index).0))
+// How many keys a sort of `tasks` input partitions into `partitions` takes from each sorted run, so
+// that a task whose partition is one run gives its share of the samples.
+private samplesPerRun(tasks: int, partitions: int) -> int =
+  int((long(SamplesPerPartition) * long(max(partitions, tasks)) + long(tasks) - 1) / long(tasks))
+
+// A sampled key, and how many records it stands for.
+private data Weighted[K](key: K, weight: long)
+
+// The step at which keys are taken from a sorted run of `count` records to give about `wanted`.
+private sampleStep(count: long, wanted: int) -> long = max(count / long(wanted), long(1))
+
+// How many sorted runs of one level a sort's map task merges into one, so that reading a task's runs
+// back holds a chunk of a few runs for each level, not one for every run it wrote.
+private val MergeWidth = 16
+
+// How many bytes of a run are encoded before they are appended to the spill file.
+private val PieceBytes = 1048576
+
+// A sort's map task: gathers records while the shuffle has memory to spare, and when it has none,
+// sorts what it holds and appends it to its spill file as a run. The sort is stable, so equal keys
+// keep the order they came in within a run, and an earlier run holds earlier records.
+//
+// A record is counted against the budget by its encoded bytes, though it is held as a value until
+// its run is written.
+private class RunWriter[K: Ord & Spillable, V: Spillable](
+    private val memory: SharedMemory,
+    private val space: SpillSpace,
+    private val wanted: int,
+)
+  private val records = Buffer[(K, V)]()
+  private val scratch = RecordWriter()
+  private val piece = RecordWriter()
+  private val runs = Buffer[Run[K]]()
+  private var file: Option[SpillFile] = None
+  private var counted: long = 0
+  private var uncounted: long = 0
+
+  // Adds `record` to the run being gathered.
+  add(record: (K, V))
+    records.addOne(record)
+    scratch.clear()
+    record.writeTo(scratch)
+    uncounted += long(scratch.length)
+    if uncounted >= CountEvery
+      memory.hold(uncounted)
+      counted += uncounted
+      uncounted = 0
+    if memory.wouldPass(uncounted) && counted + uncounted >= memory.leastSpill then spill()
+
+  // The runs the task leaves. The last stays in memory if the shuffle's budget has room for it.
+  finish() -> SortedRuns[K, V]
+    var last = Vector.empty[(K, V)]()
+    if memory.wouldPass(uncounted)
+      spill()
+    else
+      memory.hold(uncounted)
+      records.sortInPlaceBy(keyOf)
+      last = records.toVector
+    file.foreach(spills -> spills.close())
+    SortedRuns(
+      file.map(spills -> spills.path).getOrElse(""),
+      runs.toVector.map(run -> run.segment),
+      last,
+      runs.toVector.flatMap(run -> run.sample) ++ sampleOf(last.iterator(), long(last.length)),
+    )
+
+  // Sorts the records held and appends them to the spill file as a run.
+  private spill()
+    if records.isEmpty then return
+    records.sortInPlaceBy(keyOf)
+    val spills = file.getOrElse(SpillFile(space.newFile()))
+    file = Some(spills)
+    runs.addOne(writeRun(spills, records.iterator(), long(records.length), 0))
+    records.clear()
+    memory.free(counted)
+    counted = 0
+    uncounted = 0
+    mergeTail()
+
+  // While the last [MergeWidth] runs are of one level, merges them into one run of the next level,
+  // appended to the spill file. They are the latest runs, so the merged run keeps their place in the
+  // order. A record is written again once for each level, and a task holds fewer than [MergeWidth]
+  // runs of each level.
+  private mergeTail()
+    while tailIsOneLevel()
+      val spills = file.get
+      spills.flush()
+      val tail = runs.toVector.drop(runs.length - MergeWidth)
+      val count = tail.map(run -> run.segment.records).sum
+      val merged = mergeByKey(readRuns[(K, V)](spills.path, tail.map(run -> run.segment)))
+      runs.trimEnd(MergeWidth)
+      runs.addOne(writeRun(spills, merged, count, tail(0).level + 1))
+
+  // Whether the last [MergeWidth] runs are all of one level.
+  private tailIsOneLevel() -> bool =
+    runs.length >= MergeWidth
+      && runs.toVector.drop(runs.length - MergeWidth).forall(run -> run.level == runs.last.level)
+
+  // Appends `records`, `count` of them in key order, to `spills` as one run of level `level`.
+  private writeRun(spills: SpillFile, records: Iterator[(K, V)], count: long, level: int) -> Run[K]
+    val start = spills.position
+    val sample = Buffer[Weighted[K]]()
+    val step = sampleStep(count, wanted)
+    var index: long = 0
+    for record in records
+      if index % step == step / 2 then sample.addOne(Weighted(record.0, step))
+      index += 1
+      record.writeTo(piece)
+      if piece.length >= PieceBytes
+        spills.append(piece.toArray())
+        piece.clear()
+    spills.append(piece.toArray())
+    piece.clear()
+    Run(Segment(start, spills.position - start, count), level, sample.toVector)
+
+  // Keys of `records`, `count` of them in key order, taken at an even step.
+  private sampleOf(records: Iterator[(K, V)], count: long) -> Vector[Weighted[K]]
+    val step = sampleStep(count, wanted)
+    val sample = Buffer[Weighted[K]]()
+    for (record, index) in records.zipWithIndex if long(index) % step == step / 2
+      sample.addOne(Weighted(record.0, step))
+    sample.toVector
+
+// A sorted run in a sort's spill file: where it is, how many merges made it (0 for a run written
+// straight from memory), and the keys sampled from it.
+private data Run[K](segment: Segment, level: int, sample: Vector[Weighted[K]])
+
+// The runs of the spill file `path` at `segments`, each as a stream.
+private readRuns[R: Spillable](path: string, segments: Vector[Segment]) -> Iterator[Iterator[R]] =
+  segments.iterator().map(segment ->
+    Decoded[R](RecordReader(segmentChunks(path, segment)), segment.records))
+
+// What one map task of a sort left: runs of its records, each in key order, the earlier ones in its
+// spill file and the last in memory, and the keys it sampled from them.
+private data SortedRuns[K, V](
+    file: string,
+    spilled: Vector[Segment],
+    last: Vector[(K, V)],
+    sample: Vector[Weighted[K]],
+)
+
+impl[K: Ord & Spillable, V: Spillable] SortedRuns[K, V]
+  // The task's records in key order, those with equal keys in the order they came.
+  merged() -> Iterator[(K, V)] =
+    if spilled.isEmpty then last.iterator()
+    else mergeByKey(readRuns[(K, V)](file, spilled) ++ Iterator.single(last.iterator()))
+
+// Up to `partitions - 1` keys that divide the records `sample` stands for into `partitions` runs of
+// nearly equal weight, in ascending order: the bounds of a [RangePartitioner]. A key that would be a
+// bound twice is one bound, since equal keys cannot be divided.
+private weightedBounds[K: Ord](sample: Vector[Weighted[K]], partitions: int) -> Vector[K]
+  val keys = sample.sortBy(weighted -> weighted.key)
+  val total = keys.map(weighted -> weighted.weight).sum
+  val bounds = Buffer[K]()
+  var run = 1
+  var seen: long = 0
+  for weighted in keys
+    seen += weighted.weight
+    while run < partitions && seen >=total * long(run) / long(partitions)
+      if total * long(run) / long(partitions) > 0 then bounds.addOne(weighted.key)
+      run += 1
+  bounds.toVector.distinct
 
 // A run being merged: its next record, the run's place among the runs, and the records after it.
 private data Head[K, V](record: (K, V), place: int, rest: Iterator[(K, V)])

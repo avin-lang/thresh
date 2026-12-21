@@ -1,0 +1,148 @@
+module tests
+
+import dev.avinlang.thresh.{RecordReader, RecordWriter, Spillable}
+
+// A record of several variants, one of them with no fields.
+data Reading derives Spillable
+  Temperature(sensor: string, celsius: real)
+  Count(sensor: string, n: long)
+  Silent
+
+// A record of one variant whose fields are collections and options.
+data Sale(region: string, cents: long, tags: Vector[string], note: Option[string]) derives Spillable
+
+// A generic record, spillable at each spillable type it holds.
+data Box[A: Spillable](value: A) derives Spillable
+
+// A record with no fields at all, which is no bytes.
+data Marker() derives Spillable
+
+// A class, whose constructor parameters are its fields, a private one included.
+class Point(val x: int, private val y: int) derives Spillable
+  // The second coordinate.
+  second -> int = y
+
+// `bytes` handed over in pieces of `size` bytes, the last perhaps shorter.
+piecesOf(bytes: Array[byte], size: int) -> Iterator[Array[byte]] =
+  (0..<bytes.length by size).iterator().map(start ->
+    bytes.slice(start, min(start + size, bytes.length)))
+
+// The bytes `value` is written as.
+bytesOf[A: Spillable](value: A) -> Array[byte]
+  val out = RecordWriter()
+  value.writeTo(out)
+  out.toArray()
+
+// `value` written and read back, its bytes handed over in pieces of `size` bytes, and whether the
+// reader had bytes left after it.
+roundTrip[A: Spillable](value: A, size: int) -> (A, bool)
+  val reader = RecordReader(piecesOf(bytesOf(value), size))
+  val back = A.readFrom(reader)
+  (back, reader.hasMore())
+
+// Checks that `value` comes back equal and whole, read in one piece and a byte at a time.
+assertRoundTrip[A: Spillable & Eq & Debug](value: A) =
+  for size in [1, 2, 3, 1000]
+    assertEq(roundTrip(value, size), (value, false))
+
+@test("the scalars come back as they were, at their extremes")
+scalars()
+  for b in [false, true] do assertRoundTrip(b)
+  for b in [byte(0), byte(1), byte(127), byte(128), byte(255)] do assertRoundTrip(b)
+  for n in [0, 1, -1, 63, 64, -64, -65, 127, 128, int.MaxValue, int.MinValue] do assertRoundTrip(n)
+  for n in [long(0), long(8191), long(8192), long.MaxValue, long.MinValue] do assertRoundTrip(n)
+  for c in ['a', '\u{0}', 'é', '漢', '😀'] do assertRoundTrip(c)
+  for x in [0.0, 1.5, -2.25, 1e300, -1e-300, real.MaxValue] do assertRoundTrip(x)
+  assertRoundTrip(())
+
+@test("a real keeps its exact bits: negative zero, the infinities, a NaN")
+realBits()
+  for x in [-0.0, 1.0 / 0.0, -1.0 / 0.0, 0.0 / 0.0]
+    val (back, _) = roundTrip(x, 1)
+    assertEq(back.toBits, x.toBits)
+
+@test("small numbers of either sign are short, and the extremes take ten bytes")
+numberLengths()
+  for (n, length) in [
+    (long(0), 1), (long(63), 1), (long(-64), 1), (long(64), 2), (long(-65), 2),
+    (long(8191), 2), (long(8192), 3), (long.MaxValue, 10), (long.MinValue, 10),
+  ]
+    assertEq(bytesOf(n).length, length)
+  assertEq(bytesOf(int.MinValue).length, 5)
+
+@test("a string is its length and its UTF-8, whatever its characters")
+strings()
+  for s in ["", "a", "tři", "漢字", "😀 and more", "x".repeat(70000)] do assertRoundTrip(s)
+  assertEq(bytesOf("").length, 1)
+  assertEq(bytesOf("漢字").length, 7)
+
+@test("options, vectors, reverses and tuples come back, nested and empty")
+containers()
+  assertRoundTrip(Some(3))
+  val nothing: Option[string] = None
+  assertRoundTrip(nothing)
+  val someNothing: Option[Option[int]] = Some(None)
+  assertRoundTrip(someNothing)
+  assertRoundTrip(Vector.empty[int]())
+  assertRoundTrip([[1, 2], [], [3]])
+  assertRoundTrip(Reverse("z"))
+  assertRoundTrip(("key", 7))
+  assertRoundTrip((1, "two", 3.0))
+  assertRoundTrip((true, ("a", [Some(1), None]), long(4), 'q'))
+
+@test("a derived record writes its variant and fields, and comes back")
+derived()
+  assertRoundTrip(Temperature("t1", -3.5))
+  assertRoundTrip(Count("c", long.MaxValue))
+  assertRoundTrip(Silent)
+  assertRoundTrip(Sale("north", 250, ["new", "漢"], Some("gift")))
+  assertRoundTrip(Sale("", 0, [], None))
+  assertRoundTrip(Box(Box([Silent, Count("x", 1)])))
+  assertRoundTrip(Box(("pair", 2)))
+  assertRoundTrip(Marker)
+  assertEq(bytesOf(Marker).length, 0)
+  assertEq(bytesOf(Silent).length, 1)
+  val (point, _) = roundTrip(Point(3, -4), 1)
+  assertEq((point.x, point.second), (3, -4))
+
+@test("values follow one another, each read where the last ended")
+sequence()
+  val out = RecordWriter()
+  val readings: Vector[Reading] = [Silent, Temperature("a", 1.0), Count("b", -2), Silent]
+  for reading in readings do reading.writeTo(out)
+  "end".writeTo(out)
+  val reader = RecordReader(piecesOf(out.toArray(), 3))
+  assertEq(Vector.tabulate(4, _ -> Reading.readFrom(reader)), readings)
+  assertEq(string.readFrom(reader), "end")
+  assert(!reader.hasMore())
+
+@test("a writer forgets what it wrote when cleared, and counts what it holds")
+writerLength()
+  val out = RecordWriter()
+  assertEq(out.length, 0)
+  "abc".writeTo(out)
+  assertEq(out.length, 4)
+  assertEq(out.toArraySeq().length, 4)
+  out.clear()
+  assertEq(out.length, 0)
+  assertEq(out.toArray().length, 0)
+
+@test("empty pieces are passed over")
+emptyPieces()
+  val bytes = bytesOf(("ab", 300))
+  val pieces = bytes.iterator().flatMap(b -> [Array.empty[byte](), Array(b), Array.empty[byte]()])
+  assertEq(readOne[(string, int)](RecordReader(pieces)), ("ab", 300))
+
+// The value of type `A` at the reader's place.
+readOne[A: Spillable](reader: RecordReader) -> A = A.readFrom(reader)
+
+@test("reading past the last byte traps", should_trap: "a spilled record ends before its last byte")
+readPastEnd()
+  val reader = RecordReader(piecesOf(bytesOf("abc"), 2))
+  _ = string.readFrom(reader)
+  _ = int.readFrom(reader)
+
+@test("a value cut short traps", should_trap: "a spilled record ends before its last byte")
+cutShort()
+  val bytes = bytesOf("abcdef")
+  _ = string.readFrom(RecordReader(Iterator.single(bytes.slice(0, 4))))

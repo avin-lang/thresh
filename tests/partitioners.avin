@@ -1,11 +1,11 @@
 module tests
 
 import dev.avinlang.thresh.{
-  HashPartitioner, Partitioner, RangePartitioner, parallelize, rangeBounds
+  HashPartitioner, Partitioner, RangePartitioner, Spillable, parallelize, rangeBounds
 }
 
 // A key whose hash is chosen, to reach every kind of hash value.
-class Hashed(val code: long)
+class Hashed(val code: long) derives Spillable
 
 impl Eq for Hashed
   equals(other: Hashed) -> bool = code == other.code
@@ -36,7 +36,7 @@ collidingKeys()
   assertEq(totals.map(((key, n)) -> (key.name, n)).collect().sorted, [("a", 4), ("b", 2)])
 
 // A key every one of which hashes alike.
-class Clash(val name: string)
+class Clash(val name: string) derives Spillable
 
 impl Eq for Clash
   equals(other: Clash) -> bool = name == other.name

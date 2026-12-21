@@ -38,13 +38,13 @@ data Dataset[T: Sendable]
   // The partitions of `first` followed by the partitions of `second`.
   Union(first: Dataset[T], second: Dataset[T])
   // One record for each key of `input`, its values combined by `f`.
-  ReducedByKey[K: Sendable, V: Sendable](
+  ReducedByKey[K: Spillable, V: Spillable](
       input: Dataset[(K, V)],
       partitions: int,
       f: @sendable (V, V) -> V,
   ) -> Dataset[(K, V)]
   // One record for each key of `input`: totals started by `zero`, grown by `add`, joined by `merge`.
-  AggregatedByKey[K: Sendable, V: Sendable, A: Sendable](
+  AggregatedByKey[K: Spillable, V: Sendable, A: Spillable](
       input: Dataset[(K, V)],
       partitions: int,
       zero: @sendable () -> A,
@@ -52,23 +52,23 @@ data Dataset[T: Sendable]
       merge: @sendable (A, A) -> A,
   ) -> Dataset[(K, A)]
   // One record for each key of `input`, holding all its values.
-  GroupedByKey[K: Sendable, V: Sendable](
+  GroupedByKey[K: Spillable, V: Spillable](
       input: Dataset[(K, V)],
       partitions: int,
   ) -> Dataset[(K, Vector[V])]
   // One record for each key of `left` or `right`, holding its values on each side.
-  Cogrouped[K: Sendable, V: Sendable, W: Sendable](
+  Cogrouped[K: Spillable, V: Spillable, W: Spillable](
       left: Dataset[(K, V)],
       right: Dataset[(K, W)],
       partitions: int,
   ) -> Dataset[(K, (Vector[V], Vector[W]))]
   // The records of `input` in key order.
-  SortedByKey[K: Ord & Sendable, V: Sendable](
+  SortedByKey[K: Ord & Spillable, V: Spillable](
       input: Dataset[(K, V)],
       partitions: int,
   ) -> Dataset[(K, V)]
   // One of each set of equal records of `input`.
-  Distinct(input: Dataset[T], partitions: int)
+  Distinct[A: Spillable](input: Dataset[A], partitions: int) -> Dataset[A]
 
 // A dataset of `items`, split into `partitions` runs of consecutive items whose sizes differ by at
 // most one.
@@ -121,11 +121,6 @@ impl[T: Sendable] Dataset[T]
   // This dataset's partitions followed by `other`'s.
   union(other: Dataset[T]) -> Dataset[T] = Union(self, other)
 
-  // One of each set of equal records, in `partitions` partitions.
-  distinct(partitions: int = partitionCount(self)) -> Dataset[T]
-    requirePartitions(partitions)
-    Distinct(self, partitions)
-
   // Every record, partition by partition, in order.
   collect(using executor: Executor = Sequential) -> Vector[T] =
     executor.runPartitions(self, part -> part.toVector).flatten
@@ -162,6 +157,12 @@ impl[T: Sendable] Dataset[T]
   // order the partitions run in is the executor's.
   foreach(@sendable f: (T) -> unit, using executor: Executor = Sequential)
     _ = executor.runPartitions(self, part -> part.foreach(f))
+
+impl[T: Spillable] Dataset[T]
+  // One of each set of equal records, in `partitions` partitions.
+  distinct(partitions: int = partitionCount(self)) -> Dataset[T]
+    requirePartitions(partitions)
+    Distinct(self, partitions)
 
 // The number of records left in `records`, reading them all.
 private countRecords[T](records: Iterator[T]) -> long = records.foldLeft(long(0), (n, _) -> n + 1)

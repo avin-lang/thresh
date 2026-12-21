@@ -11,6 +11,26 @@ impl[K: Sendable, V: Sendable] Dataset[(K, V)]
   // The value of each record.
   values -> Dataset[V] = self.map(((_, value)) -> value)
 
+// The steps that bring the records of each key together write their records as bytes, and to disk
+// where a shuffle holds more than its memory budget, so the keys and what crosses the shuffle with
+// them are [Spillable].
+impl[K: Spillable, V: Sendable] Dataset[(K, V)]
+  // One record for each key, its values added to a total of another type, in `partitions` partitions.
+  //
+  // Each partition starts a key's total from `zero`, evaluated anew each time, and adds its own values
+  // to it with `add`; `merge` then combines the partitions' totals in order. `zero` must be an identity
+  // of `merge`, or the answer depends on how the records were divided. A total goes from the task that
+  // makes it to the one that merges it, so it is an immutable value: a number, a tuple, a `Vector`.
+  aggregateByKey[A: Spillable](
+      @sendable zero: -> A,
+      @sendable add: (A, V) -> A,
+      @sendable merge: (A, A) -> A,
+      partitions: int = partitionCount(self),
+  ) -> Dataset[(K, A)]
+    requirePartitions(partitions)
+    AggregatedByKey(self, partitions, () -> zero, add, merge)
+
+impl[K: Spillable, V: Spillable] Dataset[(K, V)]
   // One record for each key, its values combined by `f`, in `partitions` partitions.
   //
   // `f` must be associative: each partition combines its own values first, so that one value for each
@@ -34,24 +54,9 @@ impl[K: Sendable, V: Sendable] Dataset[(K, V)]
     requirePartitions(partitions)
     GroupedByKey(self, partitions)
 
-  // One record for each key, its values added to a total of another type, in `partitions` partitions.
-  //
-  // Each partition starts a key's total from `zero`, evaluated anew each time, and adds its own values
-  // to it with `add`; `merge` then combines the partitions' totals in order. `zero` must be an identity
-  // of `merge`, or the answer depends on how the records were divided. A total goes from the task that
-  // makes it to the one that merges it, so it is an immutable value: a number, a tuple, a `Vector`.
-  aggregateByKey[A: Sendable](
-      @sendable zero: -> A,
-      @sendable add: (A, V) -> A,
-      @sendable merge: (A, A) -> A,
-      partitions: int = partitionCount(self),
-  ) -> Dataset[(K, A)]
-    requirePartitions(partitions)
-    AggregatedByKey(self, partitions, () -> zero, add, merge)
-
   // For each key of either dataset, the values this one holds for it and the values `other` does, in
   // `partitions` partitions. A key missing from one side has no values there.
-  cogroup[W: Sendable](
+  cogroup[W: Spillable](
       other: Dataset[(K, W)],
       partitions: int = max(partitionCount(self), partitionCount(other)),
   ) -> Dataset[(K, (Vector[V], Vector[W]))]
@@ -60,14 +65,14 @@ impl[K: Sendable, V: Sendable] Dataset[(K, V)]
 
   // A record for each pair of a value here and a value in `other` under the same key. A key missing
   // from either side is dropped.
-  join[W: Sendable](
+  join[W: Spillable](
       other: Dataset[(K, W)],
       partitions: int = max(partitionCount(self), partitionCount(other)),
   ) -> Dataset[(K, (V, W))] =
     self.cogroup(other, partitions).flatMap(((key, (vs, ws))) -> pairs(key, vs, ws))
 
   // The records of [Dataset.join], and one with `None` for each value here whose key `other` lacks.
-  leftJoin[W: Sendable](
+  leftJoin[W: Spillable](
       other: Dataset[(K, W)],
       partitions: int = max(partitionCount(self), partitionCount(other)),
   ) -> Dataset[(K, (V, Option[W]))] =
@@ -75,7 +80,7 @@ impl[K: Sendable, V: Sendable] Dataset[(K, V)]
 
   // The records of [Dataset.join], and one with `None` for each value of `other` whose key is not
   // here.
-  rightJoin[W: Sendable](
+  rightJoin[W: Spillable](
       other: Dataset[(K, W)],
       partitions: int = max(partitionCount(self), partitionCount(other)),
   ) -> Dataset[(K, (Option[V], W))] =
@@ -83,13 +88,13 @@ impl[K: Sendable, V: Sendable] Dataset[(K, V)]
 
   // The records of [Dataset.join], and one with `None` for each value on either side whose key the
   // other side lacks.
-  fullJoin[W: Sendable](
+  fullJoin[W: Spillable](
       other: Dataset[(K, W)],
       partitions: int = max(partitionCount(self), partitionCount(other)),
   ) -> Dataset[(K, (Option[V], Option[W]))] =
     self.cogroup(other, partitions).flatMap(((key, (vs, ws))) -> pairs(key, orNone(vs), orNone(ws)))
 
-impl[K: Ord & Sendable, V: Sendable] Dataset[(K, V)]
+impl[K: Ord & Spillable, V: Spillable] Dataset[(K, V)]
   // The records in ascending key order, partition after partition, in `partitions` partitions.
   // Records with equal keys keep their order and share a partition.
   //

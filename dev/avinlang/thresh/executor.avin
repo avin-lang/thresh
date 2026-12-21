@@ -15,14 +15,34 @@ trait Executor
   // The results of `task(0)` up to `task(count - 1)`, in that order, each task run once.
   runTasks[R: Sendable](count: int, @sendable task: (int) -> R) -> Vector[R]
 
+  // How much each shuffle this executor runs may hold in memory, and where the rest goes.
+  memory -> MemoryBudget = MemoryBudget(DefaultMemoryBytes)
+
+  // This executor with its shuffles held to `budget`.
+  withMemory(budget: MemoryBudget) -> Executor = Budgeted(self, budget)
+
+  // This executor with each shuffle holding at most `bytes` bytes of records in memory.
+  //
+  // ```
+  // val sorted = parallelize((1..1000).map(n -> (-n, n)), 8).sortByKey()
+  // println(sorted.take(2, executor = Parallel(4).withMemory(4096))) // [(-1000, 1000), (-999, 999)]
+  // ```
+  withMemory(bytes: long) -> Executor = withMemory(MemoryBudget(bytes))
+
   // `task` applied to each partition of `dataset` and its number, the results in partition order. The
   // stages before the plan's last one run first, once each.
+  //
+  // The spill files the shuffles write are removed when the last task has finished, not when a
+  // partition's stream ends, since a task may stop reading early (`take` does).
   runNumbered[T: Sendable, R: Sendable](
       dataset: Dataset[T],
       @sendable task: (int, Iterator[T]) -> R,
   ) -> Vector[R]
-    val stage = finalStage(dataset, executor = self)
-    runTasks(stage.partitions, index -> task(index, stage.open(index)))
+    val space = SpillSpace(memory)
+    defer space.release()
+    val stage = finalStage(dataset, executor = self, space = space)
+    val results = runTasks(stage.partitions, index -> task(index, stage.open(index)))
+    results
 
   // `task` applied to each partition of `dataset`, the results in partition order.
   runPartitions[T: Sendable, R: Sendable](
@@ -58,6 +78,15 @@ class Parallel(val workers: int = processors()): Executor
         threads.spawn(() -> takeTasks(started, results, task)))
     results.map(result -> result.load().get)
 
+// `executor` with its shuffles held to `memory`.
+private class Budgeted(private val executor: Executor, private val budget: MemoryBudget): Executor
+  require(budget.bytes >= 0, s"a memory budget is a number of bytes from 0 up, not ${budget.bytes}")
+
+  override memory -> MemoryBudget = budget
+
+  override runTasks[R: Sendable](count: int, @sendable task: (int) -> R) -> Vector[R] =
+    executor.runTasks(count, task)
+
 // One worker's share of a stage: takes the next task until all are `started`, and puts what each answers
 // at its task's place in `results`.
 private takeTasks[R: Sendable](
@@ -73,19 +102,24 @@ private takeTasks[R: Sendable](
 // The environment variable [chosenExecutor] reads.
 val WorkersVariable = "THRESH_WORKERS"
 
-// The executor the environment variable `THRESH_WORKERS` asks for, so that one compiled program runs
-// either way: `sequential` is [Sequential], a number is [Parallel] with that many workers, and with the
-// variable unset there is a worker for each processor.
+// The executor the environment variables `THRESH_WORKERS` and `THRESH_MEMORY` ask for, so that one
+// compiled program runs either way: `sequential` is [Sequential], a number is [Parallel] with that
+// many workers, and with the variable unset there is a worker for each processor. `THRESH_MEMORY`, if
+// it is set, is each shuffle's memory budget, as [memoryFor] reads it.
 //
 // ```
-// main() -> Result[unit, InvalidWorkers]
+// main() -> Result[unit, InvalidWorkers | InvalidMemory]
 //   given executor: Executor = chosenExecutor()?
 //   println(parallelize(1..1000, 16).count())
 //   Ok(())
 // ```
-chosenExecutor() -> Result[Executor, InvalidWorkers] = env(WorkersVariable) match
-  Some(setting) -> executorFor(setting)
-  None -> Ok(Parallel())
+chosenExecutor() -> Result[Executor, InvalidWorkers | InvalidMemory]
+  val executor = env(WorkersVariable) match
+    Some(setting) -> executorFor(setting)?
+    None -> Parallel()
+  env(MemoryVariable) match
+    Some(setting) -> Ok(executor.withMemory(memoryFor(setting)?))
+    None -> Ok(executor)
 
 // The executor `setting` asks for, as [chosenExecutor] reads it.
 executorFor(setting: string) -> Result[Executor, InvalidWorkers] = setting match

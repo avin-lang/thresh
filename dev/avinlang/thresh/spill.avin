@@ -1,0 +1,148 @@
+// How much of a shuffle is held in memory, and the files that hold the rest.
+module dev.avinlang.thresh
+
+import avin.fs
+import avin.io.{AlreadyExists, IoError}
+import avin.process.{pid, tempRoot}
+import avin.threads.{Atomic, Mutex}
+
+// How many bytes of records each shuffle may hold in memory, and the directory under which each
+// action makes a directory of its own for the records that do not fit.
+//
+// A record is counted by the bytes [Spillable] writes it as. The map tasks of one shuffle share its
+// budget: a task that would take the shuffle past it writes what it holds to its spill file and goes
+// on. A budget of 0 writes every record to disk.
+data MemoryBudget(bytes: long, spillRoot: string = tempRoot())
+
+// The budget of a shuffle when nothing else is asked for: 512 MiB.
+val DefaultMemoryBytes: long = long(512) * 1024 * 1024
+
+// The environment variable [chosenExecutor] reads for a memory budget.
+val MemoryVariable = "THRESH_MEMORY"
+
+// The budget a `THRESH_MEMORY` setting names: a number of bytes, or a number followed by `K`, `M` or
+// `G` for that many KiB, MiB or GiB.
+//
+// ```
+// println(memoryFor("64M").map(budget -> budget.bytes)) // Ok(67108864)
+// ```
+memoryFor(setting: string) -> Result[MemoryBudget, InvalidMemory]
+  val (digits, scale) = setting.lastOption match
+    Some('K') -> (setting.sliceUntil(setting.byteLength - 1), long(1024))
+    Some('M') -> (setting.sliceUntil(setting.byteLength - 1), long(1024) * 1024)
+    Some('G') -> (setting.sliceUntil(setting.byteLength - 1), long(1024) * 1024 * 1024)
+    _ -> (setting, long(1))
+  digits.toLongOption() match
+    Some(count) if 0 <= count <= long.MaxValue / scale -> Ok(MemoryBudget(count * scale))
+    _ -> Err(InvalidMemory(setting))
+
+// A value of `THRESH_MEMORY` that names no budget.
+data InvalidMemory(setting: string)
+
+impl Error for InvalidMemory
+  message -> string =
+    s"$MemoryVariable is \"$setting\"; it must be bytes from 0 up, with K, M or G for KiB, MiB or GiB"
+
+// The spill files of one action and the budget its shuffles keep to.
+//
+// The directory is made the first time a shuffle spills, inside the budget's `spillRoot`, and
+// [SpillSpace.release] removes it with everything in it when the action has finished. An action that
+// never spills makes no directory.
+class SpillSpace(val budget: MemoryBudget)
+  private val dir = Mutex[Option[string]](None)
+  private val files = Atomic(0)
+
+  // The path of a new file in the spill directory, making the directory if it is not there yet.
+  newFile() -> string
+    val made = dir.update(current -> current match
+      Some(_) -> current
+      None -> Some(makeSpillDir(budget.spillRoot)))
+    s"${made.get}/${files.add(1)}.spill"
+
+  // Removes the spill directory and every file in it, if a shuffle made one.
+  release() = dir.get() match
+    Some(made) -> fs.removeDirAll(made) match
+      Ok(_) -> ()
+      Err(e) -> fail(s"cannot remove the spill directory $made: ${e.message}")
+    None -> ()
+
+// Counts the spill directories this process has made, so that each has a name of its own.
+private val spillDirs = Atomic(0)
+
+// A new, empty directory inside `root`, named after this process.
+private makeSpillDir(root: string) -> string
+  loop
+    val dir = s"$root/thresh-${pid()}-${spillDirs.add(1)}"
+    fs.createDir(dir) match
+      Ok(_) -> return dir
+      Err(IoError(AlreadyExists, _, _)) -> ()
+      Err(e) -> fail(s"cannot make a spill directory in $root: ${e.message}")
+
+// The bytes of one shuffle's records that its map tasks hold in memory, shared by all of them, and the
+// budget they keep to.
+private class SharedMemory(val budget: long)
+  private val held = Atomic(long(0))
+
+  // The least a task writes to disk at a time, an eighth of the budget and at most 8 MiB, so that a
+  // task finding the budget spent by others does not spill a record at a time.
+  val leastSpill: long = min(budget / 8, long(8) * 1024 * 1024)
+
+  // Whether holding `more` bytes besides those counted would pass the budget.
+  wouldPass(more: long) -> bool = held.load() + more > budget
+
+  // Counts `bytes` more as held.
+  hold(bytes: long) = _ = held.add(bytes)
+
+  // Counts `bytes` as held no longer.
+  free(bytes: long) = _ = held.add(-bytes)
+
+// Where a run of records begins in a spill file, how many bytes it takes, and how many records it
+// holds.
+private data Segment(start: long, length: long, records: long)
+
+// A spill file a task writes, each run of bytes appended after the last.
+private class SpillFile(val path: string)
+  private val file = fs.create(path) match
+    Ok(opened) -> opened
+    Err(e) -> fail(s"cannot make the spill file $path: ${e.message}")
+  private var written: long = 0
+
+  // Where the next bytes appended will begin.
+  position -> long = written
+
+  // Appends `bytes`.
+  append(bytes: Array[byte])
+    file.write(bytes) match
+      Ok(_) -> written += long(bytes.length)
+      Err(e) -> fail(s"cannot write the spill file $path: ${e.message}")
+
+  // Writes out what is buffered, so that a reader of the file sees every byte appended.
+  flush() = file.flush() match
+    Ok(_) -> ()
+    Err(e) -> fail(s"cannot write the spill file $path: ${e.message}")
+
+  // Writes out what is buffered and closes the file.
+  close() = file.close() match
+    Ok(_) -> ()
+    Err(e) -> fail(s"cannot write the spill file $path: ${e.message}")
+
+// How many bytes of a spill file are read at a time.
+private val ChunkBytes: long = 65536
+
+// The bytes of `segment` of the file `path`, a chunk at a time. The file is opened for each chunk and
+// closed again, so a stream stopped early leaves nothing open, and any thread may read it.
+private segmentChunks(path: string, segment: Segment) -> Iterator[Array[byte]]
+  val end = segment.start + segment.length
+  Iterator.unfold(segment.start, at ->
+    if at >= end then None else Some((readChunk(path, at, min(ChunkBytes, end - at)), at + ChunkBytes)))
+
+// `length` bytes of the file `path` from `start`.
+private readChunk(path: string, start: long, length: long) -> Array[byte]
+  val file = fs.open(path) match
+    Ok(opened) -> opened
+    Err(e) -> fail(s"cannot open the spill file $path: ${e.message}")
+  defer _ = file.close()
+  file.readAt(start, int(length)) match
+    Ok(bytes) if long(bytes.length) == length -> bytes
+    Ok(bytes) -> fail(s"the spill file $path ends ${length - long(bytes.length)} bytes early")
+    Err(e) -> fail(s"cannot read the spill file $path: ${e.message}")

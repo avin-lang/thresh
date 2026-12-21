@@ -1,0 +1,245 @@
+// Records as bytes, for a shuffle that holds more than its memory budget allows.
+module dev.avinlang.thresh
+
+// A record a shuffle can hold as bytes, write to disk, and read back.
+//
+// The bytes are thresh's own, written and read by one run of one program, so they carry no field
+// names and no version: an integer is a variable-length number, a string its length and its UTF-8, a
+// tuple its items in order, and a value of a type of several variants the number of its variant and
+// then its fields. The scalars, `string`, `unit`, `Option`, `Vector`, `Reverse` and tuples of up to
+// four items are spillable where what they hold is; a program's own data type or class is spillable
+// by `derives Spillable`.
+//
+// ```
+// data Sale(region: string, cents: long) derives Spillable
+//
+// val totals = parallelize([Sale("north", 250), Sale("south", 100)], 2)
+//   .map(sale -> (sale.region, sale))
+//   .reduceByKey((a, b) -> Sale(a.region, a.cents + b.cents))
+// ```
+trait Spillable: Sendable
+  // Writes this value to `out`.
+  writeTo(out: RecordWriter)
+
+  // The value [Spillable.writeTo] wrote at the reader's place.
+  static readFrom(input: RecordReader) -> Self
+
+// Where records are written as bytes: a run of bytes that grows as values are added.
+class RecordWriter()
+  private val bytes = Buffer[byte]()
+
+  // How many bytes are written.
+  length -> int = bytes.length
+
+  // Adds one byte.
+  writeByte(b: byte) = bytes.addOne(b)
+
+  // Adds `n` as a variable-length number: zigzag, so that small negative numbers are short too, then
+  // seven bits a byte, lowest first, the high bit set on every byte but the last.
+  writeLong(n: long)
+    var rest = (n << 1) ^ (n >> 63)
+    while rest >>> 7 != 0
+      bytes.addOne(byte(int(rest & 0x7f) | 0x80))
+      rest = rest >>> 7
+    bytes.addOne(byte(int(rest)))
+
+  // Adds `s` as its length in bytes and then its UTF-8.
+  writeString(s: string)
+    writeLong(long(s.byteLength))
+    for offset in 0..<s.byteLength do bytes.addOne(s.byteAt(offset))
+
+  // The bytes written, as a new array.
+  toArray() -> Array[byte] = bytes.toArray()
+
+  // The bytes written, as an immutable sequence another thread may read.
+  toArraySeq() -> ArraySeq[byte] = bytes.toArraySeq
+
+  // Forgets every byte written.
+  clear() = bytes.clear()
+
+// Reads back what a [RecordWriter] wrote, from bytes that arrive a chunk at a time. A value may be
+// cut between two chunks anywhere.
+class RecordReader(private val pieces: Iterator[Array[byte]])
+  private var chunk = Array.empty[byte]()
+  private var cursor = 0
+
+  // Whether there are bytes left to read.
+  hasMore() -> bool
+    while cursor == chunk.length
+      if !pieces.hasNext() then return false
+      chunk = pieces.next()
+      cursor = 0
+    true
+
+  // The next byte.
+  readByte() -> byte
+    if !hasMore() then fail("a spilled record ends before its last byte")
+    cursor += 1
+    chunk(cursor - 1)
+
+  // The next number written by [RecordWriter.writeLong].
+  readLong() -> long
+    var zigzag: long = 0
+    var shift: long = 0
+    loop
+      val b = int(readByte())
+      zigzag = zigzag | (long(b & 0x7f) << shift)
+      if b < 0x80 then break
+      shift += 7
+    (zigzag >>> 1) ^ -(zigzag & 1)
+
+  // The next string written by [RecordWriter.writeString].
+  readString() -> string
+    val length = int(readLong())
+    if length == 0 then return ""
+    _ = hasMore()
+    if chunk.length - cursor >= length
+      cursor += length
+      return string.fromUtf8Lossy(chunk.slice(cursor - length, cursor))
+    val text = Array.fill(length, byte(0))
+    for offset in 0..<length do text(offset) = readByte()
+    string.fromUtf8Lossy(text)
+
+// The `count` records `input` holds, each read when it is asked for. The count, not the end of the
+// bytes, ends the stream, since a record of some types (`unit`, a data type with no fields) is no
+// bytes at all.
+private class Decoded[R: Spillable](private val input: RecordReader, private var count: long): Iterator[R]
+  override hasNext() -> bool = count > 0
+
+  override next() -> R
+    if count == 0 then fail("no records are left")
+    count -= 1
+    R.readFrom(input)
+
+impl Spillable for bool
+  writeTo(out: RecordWriter) = out.writeByte(if self then byte(1) else byte(0))
+  static readFrom(input: RecordReader) -> bool = input.readByte() != byte(0)
+
+impl Spillable for byte
+  writeTo(out: RecordWriter) = out.writeByte(self)
+  static readFrom(input: RecordReader) -> byte = input.readByte()
+
+impl Spillable for int
+  writeTo(out: RecordWriter) = out.writeLong(long(self))
+  static readFrom(input: RecordReader) -> int = int(input.readLong())
+
+impl Spillable for long
+  writeTo(out: RecordWriter) = out.writeLong(self)
+  static readFrom(input: RecordReader) -> long = input.readLong()
+
+// A `real` is the eight bytes of its IEEE 754 encoding, so every value comes back exactly, a NaN's
+// payload included.
+impl Spillable for real
+  writeTo(out: RecordWriter)
+    val bits = self.toBits
+    for shift in 0..<8 do out.writeByte(byte(int((bits >>> long(shift * 8)) & 0xff)))
+  static readFrom(input: RecordReader) -> real
+    var bits: long = 0
+    for shift in 0..<8 do bits = bits | (long(int(input.readByte())) << long(shift * 8))
+    real.fromBits(bits)
+
+impl Spillable for char
+  writeTo(out: RecordWriter) = out.writeLong(long(int(self)))
+  static readFrom(input: RecordReader) -> char = char(int(input.readLong()))
+
+impl Spillable for string
+  writeTo(out: RecordWriter) = out.writeString(self)
+  static readFrom(input: RecordReader) -> string = input.readString()
+
+impl Spillable for unit
+  writeTo(out: RecordWriter) = ()
+  static readFrom(input: RecordReader) -> unit = ()
+
+impl[A: Spillable] Spillable for Option[A]
+  writeTo(out: RecordWriter) = self match
+    Some(a) ->
+      out.writeByte(byte(1))
+      a.writeTo(out)
+    None -> out.writeByte(byte(0))
+  static readFrom(input: RecordReader) -> Option[A] =
+    if input.readByte() == byte(0) then None else Some(A.readFrom(input))
+
+impl[A: Spillable] Spillable for Vector[A]
+  writeTo(out: RecordWriter)
+    out.writeLong(long(self.length))
+    for a in self do a.writeTo(out)
+  static readFrom(input: RecordReader) -> Vector[A]
+    val length = int(input.readLong())
+    Vector.tabulate(length, _ -> A.readFrom(input))
+
+impl[A: Ord & Spillable] Spillable for Reverse[A]
+  writeTo(out: RecordWriter) = self.value.writeTo(out)
+  static readFrom(input: RecordReader) -> Reverse[A] = Reverse(A.readFrom(input))
+
+impl[A: Spillable, B: Spillable] Spillable for (A, B)
+  writeTo(out: RecordWriter)
+    self.0.writeTo(out)
+    self.1.writeTo(out)
+  static readFrom(input: RecordReader) -> (A, B)
+    val a = A.readFrom(input)
+    (a, B.readFrom(input))
+
+impl[A: Spillable, B: Spillable, C: Spillable] Spillable for (A, B, C)
+  writeTo(out: RecordWriter)
+    self.0.writeTo(out)
+    self.1.writeTo(out)
+    self.2.writeTo(out)
+  static readFrom(input: RecordReader) -> (A, B, C)
+    val a = A.readFrom(input)
+    val b = B.readFrom(input)
+    (a, b, C.readFrom(input))
+
+impl[A: Spillable, B: Spillable, C: Spillable, D: Spillable] Spillable for (A, B, C, D)
+  writeTo(out: RecordWriter)
+    self.0.writeTo(out)
+    self.1.writeTo(out)
+    self.2.writeTo(out)
+    self.3.writeTo(out)
+  static readFrom(input: RecordReader) -> (A, B, C, D)
+    val a = A.readFrom(input)
+    val b = B.readFrom(input)
+    val c = C.readFrom(input)
+    (a, b, c, D.readFrom(input))
+
+// The derived form: the number of the value's variant, where its type has more than one, then each
+// field by its own type's form, in the order they are declared.
+derive Spillable for T
+  writeTo(out: RecordWriter) = _ = T.walk(self, FieldWriter(out, T.shape()))
+  static readFrom(input: RecordReader) -> T = T.build(FieldReader(input)) match
+    Ok(value) -> value
+    Err(problem) -> fail(problem)
+
+// Writes a value's variant and fields in the derived form.
+private data FieldWriter(out: RecordWriter, shape: TypeShape)
+
+impl ShapeVisitor for FieldWriter
+  variant(v: VariantShape) -> FieldWriter
+    if shape.variantCount > 1 then out.writeLong(long(v.index))
+    self
+
+impl FieldWriter
+  field[F: Spillable](f: FieldShape, value: F) -> FieldWriter
+    value.writeTo(out)
+    self
+
+// Reads a value's variant and then its fields in order, in the derived form. Nothing it reads can be
+// missing or repeated, since the same program wrote it.
+private class FieldReader(private val input: RecordReader)
+  private var fieldsRead = 0
+
+impl ShapeBuilder[string] for FieldReader
+  variant(t: TypeShape) -> Result[int, string]
+    fieldsRead = 0
+    Ok(if t.variantCount > 1 then int(input.readLong()) else 0)
+
+  next(v: VariantShape) -> Result[Option[int], string]
+    if fieldsRead == v.fieldCount then return Ok(None)
+    fieldsRead += 1
+    Ok(Some(fieldsRead - 1))
+
+  duplicate(f: FieldShape) -> string = s"the field `${f.name}` was read twice"
+
+impl FieldReader
+  field[F: Spillable](f: FieldShape) -> Result[F, string] = Ok(F.readFrom(input))
+
+  missing[F: Spillable](f: FieldShape) -> Result[F, string] = Err(s"the field `${f.name}` is missing")

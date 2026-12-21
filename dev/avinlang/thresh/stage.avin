@@ -16,9 +16,14 @@ impl[T: Sendable] Stage[T]
 // The last stage of `dataset`, ready to run. This is the meaning of every step.
 //
 // A shuffle ends one stage and begins the next, so every stage before the last runs here, once, on
-// `executor`; the last stage reads what the shuffles before it left. A plan with no shuffle is one
-// stage, and nothing runs until it is opened.
-finalStage[T: Sendable](dataset: Dataset[T], using executor: Executor) -> Stage[T]
+// `executor`; the last stage reads what the shuffles before it left, some of it from the spill files
+// of `space`, which must outlive every read. A plan with no shuffle is one stage, and nothing runs
+// until it is opened.
+finalStage[T: Sendable](
+    dataset: Dataset[T],
+    using executor: Executor,
+    space: SpillSpace,
+) -> Stage[T]
 finalStage(Source(partitions, open)) = Stage(partitions, open)
 finalStage(Mapped(input, f)) = finalStage(input).through(part -> part.map(f))
 finalStage(Filtered(input, keep)) = finalStage(input).through(part -> part.filter(keep))

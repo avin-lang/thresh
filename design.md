@@ -114,7 +114,8 @@ The steps are in `keyed.avin`, the partitioners in `partitioner.avin`, the shuff
   for each side. Running it once is what `cache` is for.
 - **Tasks write blocks, one for each output partition, behind `ShuffleOutput`**, whose one abstract
   method is `blocks(j)`: output partition `j`'s blocks as streams, in the order of the map tasks.
-  The implementation holds them in memory; spilling replaces it and changes no step.
+  A block is encoded records, held in memory or spilled to disk (see Spilling below); no step knows
+  which.
 - **Values keep their order.** Blocks are read in map order, so a key's values are combined and
   gathered in the order the records had, and `f` has to be associative only, not commutative. Keys
   come out in the order they are first met. That makes a result the same for every executor, not only
@@ -127,10 +128,12 @@ The steps are in `keyed.avin`, the partitioners in `partitioner.avin`, the shuff
   multiples of the partition count would share one partition; the hash is multiplied by an odd constant
   and the product's high half, which is never negative, is taken modulo the count.
 - **`sortByKey` samples when the action runs, from its own map output.** The map tasks sort their
-  partitions; keys taken from the sorted runs at an even step give the bounds; a second stage divides
-  the runs by range; each output partition merges its blocks. The input is read once, making the plan
-  runs nothing, and the partitions come out nearly even. A sort is therefore three stages of tasks.
-  The runs are sorted in memory.
+  partitions into runs; keys taken from each sorted run at an even step, each weighing as many
+  records as the step, give the bounds; a second stage divides each task's runs, merged, by range;
+  each output partition merges its blocks. The input is read once, making the plan runs nothing, and
+  the partitions come out nearly even. A sort is therefore three stages of tasks. A task whose
+  partition fits its budget has one run, held in memory; a larger one spills sorted runs (see
+  Spilling below).
 - **The sort is stable**, and equal keys share a partition: a range partitioner's bound is the
   greatest key of its partition. Where there are fewer distinct keys than partitions, the last
   partitions are empty; the count is still the one asked for.
@@ -175,6 +178,71 @@ The steps are in `keyed.avin`, the partitioners in `partitioner.avin`, the shuff
   order among those that ran.
 - **No retries.** On one machine a task that failed fails again: it reads the same input and runs the
   same code. A retry belongs to stage 5, where a lost worker is a reason to run a task elsewhere.
+
+### Spilling (decided 2026-12-21)
+
+The record format is in `spillable.avin`, the budget and the spill files in `spill.avin`, the map
+tasks that spill in `shuffle.avin`.
+
+- **A record crosses a shuffle as bytes.** A map task encodes each record into its output partition's
+  block as it routes it, so a block held in memory is the same bytes a spill file holds and one
+  reader decodes both. The budget then counts what is really held, and encoded records are far
+  smaller than the values they stand for: a word count's `(string, int)` is a few bytes, against a
+  tuple and a string object on the heap.
+- **The format is thresh's own: the trait `Spillable`**, with `writeTo(RecordWriter)` and a static
+  `readFrom(RecordReader)`, instances for the scalars, `string`, `unit`, `Option`, `Vector`, `Reverse`
+  and tuples of up to four items, and a derive template over avin's shapes, so a program's record type
+  is spillable by `derives Spillable`. Integers are zigzag variable-length numbers, a string its byte
+  length and its UTF-8, a `real` its eight IEEE bytes (a NaN keeps its payload), a value of a type of
+  several variants its variant's number and then its fields. Bytes written and read by one run of one
+  program need no field names, no version and no validation. Not `avin.cbor` or `avin.msgpack`: they
+  write every record as a map of its fields by name and check input from outside (limits, error
+  paths), which costs on every record, and they have no instances for tuples, which most of thresh's
+  records are. Not SIFT: a text format for data at rest. The cost is a bound: every step that
+  shuffles asks `Spillable` of what crosses (`K` and `V` of `reduceByKey`, `K` and the total of
+  `aggregateByKey`, the record of `distinct`), where it asked `Sendable` before; `Spillable` extends
+  `Sendable`.
+- **A stream of records is ended by its count, not its bytes**, since `unit` and a data type with no
+  fields are no bytes at all. A segment of a spill file and a held block each know how many records
+  they hold.
+- **The budget is for each shuffle, shared by its map tasks.** A task counts what it holds against the
+  shuffle's shared count in steps of 64 KiB, so tasks do not contend on every record. When one more
+  record would take the shuffle past its budget, and the task holds at least the least spill (an
+  eighth of the budget, at most 8 MiB, so a task finding the budget spent by others does not spill a
+  record at a time), the task appends each of its blocks to its spill file as a segment and empties
+  them. A task that finishes keeps what it still holds in memory if the budget has room, and spills it
+  if not. One shuffle's output thus holds about the budget, plus 64 KiB for each running task. A
+  block's records are its segments in the order they were written, then what is held, so they keep
+  the order they came in, and spilling changes no answer, not even its order.
+- **The default budget is 512 MiB a shuffle**, a fixed number rather than a share of the machine's
+  memory: a run then spills at the same point on every machine, so its behaviour can be reproduced and
+  its measurements compared. Encoded records are compact (512 MiB holds tens of millions of word-count
+  records), and a plan rarely has more than two or three shuffles holding output at once (a join's two
+  sides), so the default stays well inside the 8 GB and more that thresh's machines have. A program
+  sets it on any executor (`withMemory(bytes)`, or `withMemory(MemoryBudget(bytes, spillRoot))` for
+  another directory), and `chosenExecutor` reads `THRESH_MEMORY`: a number of bytes, or one followed
+  by `K`, `M` or `G`. A budget of 0 writes every record to disk, which the laws are checked under.
+- **One spill file for each map task, in a directory for each action.** The directory,
+  `thresh-<pid>-<n>` under the budget's `spillRoot` (the platform's temporary directory unless
+  given), is made the first time a shuffle spills, so an action that never spills makes none.
+  `Executor.runNumbered` removes it after the action's last task has finished, not when a stream
+  reaches its end, because a stream stopped early (`take`) never says that it ended. A trap stops the
+  program and leaves the directory behind (the thread-trap gap above).
+- **A reader opens the file for each 64 KiB chunk and closes it again**, so a stream stopped early
+  holds no descriptor, any thread may read any file, and the last stage of a sort, which merges a block
+  of every map task at once, needs no descriptor per block. A failed read or write of a spill file
+  traps, naming the file: a stream of records has no place for an error value.
+- **The sort spills sorted runs.** Its map task gathers records as values, since it compares keys,
+  counting each by its encoded bytes, so the memory a sort holds is larger than its budget by what a
+  value costs over its bytes. When the budget is reached it sorts what it holds (stably) and appends it
+  to its spill file as a run. Sixteen runs of one level are merged into one run of the next level,
+  appended to the same file: a record is written again once for each level, and reading a task's runs
+  back holds a chunk of fewer than sixteen runs for each level. The task's records are the merge of its
+  runs, equal keys in the order of the runs, so the sort stays stable. Keys are sampled from each run
+  as it is written, about `100 × max(partitions, tasks) / tasks` from each, each weighted by its step;
+  a task with one run gives exactly the sample an in-memory sort did. The bounds are an estimate, and
+  a budget that divides the runs differently may move them; where every key is sampled (a small input)
+  they are the same for every budget.
 
 ### Files (decided 2026-12-21)
 
@@ -239,7 +307,8 @@ Stated as contracts and tested as properties across executors:
 
 The laws are checked by `tests/laws.avin` on generated inputs at every partition count from 1 to
 12, under `Sequential`, under a test executor that runs the partitions backwards, and under `Parallel`
-with 1, 2 and 16 workers. The shuffle's laws take a second partition count for its output.
+with 1, 2 and 16 workers, each with the default memory budget and with a budget of 0, which spills
+every record a shuffle sends. The shuffle's laws take a second partition count for its output.
 
 ## Open questions
 

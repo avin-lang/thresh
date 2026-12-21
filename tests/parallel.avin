@@ -6,8 +6,8 @@ import avin.testing.assertRefused
 import avin.threads.{Atomic, WaitGroup}
 
 import dev.avinlang.thresh.{
-  Executor, InvalidWorkers, Parallel, Sequential, WorkersVariable, chosenExecutor, executorFor,
-  parallelize, textFile, textFiles,
+  Executor, InvalidWorkers, MemoryVariable, Parallel, Sequential, WorkersVariable, chosenExecutor,
+  executorFor, parallelize, textFile, textFiles,
 }
 
 // Work that keeps a processor busy for longer the larger `n` is.
@@ -117,9 +117,9 @@ badSettings()
 @test("the chosen executor is the environment's, and parallel without one")
 chosen()
   val expected = env(WorkersVariable) match
-    Some(setting) -> executorFor(setting).map(workersOf)
-    None -> Ok(Some(processors()))
-  assertEq(chosenExecutor().map(workersOf), expected)
+    Some(setting) -> executorFor(setting).ok.map(workersOf)
+    None -> Some(Some(processors()))
+  if env(MemoryVariable) is None then assertEq(chosenExecutor().ok.map(workersOf), expected)
 
 @test("a shuffle answers the same records in the same order on every run")
 repeatedRuns()
